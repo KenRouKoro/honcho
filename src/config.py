@@ -881,7 +881,7 @@ class DeriverSettings(HonchoSettings):
 
     ENABLED: bool = True
 
-    WORKERS: Annotated[int, Field(default=1, gt=0, le=100)] = 1
+    WORKERS: Annotated[int, Field(default=2, gt=0, le=100)] = 2
     POLLING_SLEEP_INTERVAL_SECONDS: Annotated[
         float, Field(default=1.0, gt=0.0, le=60.0)
     ] = 1.0
@@ -1591,11 +1591,8 @@ class DreamSettings(HonchoSettings):
     )
     WINDOW_TIMEZONE: str = "UTC"
 
-    # Spread deferred dreams across the window instead of releasing them all at
-    # the window start. `clamp_wake_to_window` sends every due dream to the same
-    # instant, so without jitter the first hour of the window absorbs the whole
-    # collection's load (measured: 133 of 569 dreams landed in the 02:00 hour —
-    # doc/memory_layer_decision.md §24.2). 0 disables the jitter.
+    # Deferred timers and recovery scans share a stable offset for each
+    # collection, dream type and local window. Zero disables spreading.
     WINDOW_JITTER_MINUTES: Annotated[int, Field(default=180, ge=0, le=1440)] = 180
 
     # Per-session override of the window above, read from

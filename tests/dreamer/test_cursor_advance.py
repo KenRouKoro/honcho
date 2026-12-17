@@ -3,7 +3,9 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from sqlalchemy.ext.asyncio import AsyncSession
 
+from src import crud, models
 from src.config import settings
 from src.dreamer.dream_scheduler import schedule_backlog_dream
 from src.dreamer.orchestrator import DreamResult, process_dream
@@ -13,6 +15,7 @@ from src.dreamer.working_memory import (
     NotesCursor,
     WorkItem,
     WorkList,
+    load_dream_state,
 )
 from src.schemas import DreamType
 from src.utils.queue_payload import DreamPayload
@@ -111,25 +114,50 @@ async def _run_process_dream(
 
 
 @pytest.mark.asyncio
-async def test_unshown_backlog_stays_counted_as_new():
-    result = _result(True, True)
-    result.state = DreamState(
-        cursor=NotesCursor(),
-        work_list=WorkList(
-            items=[WorkItem(id="x", content="c", created_at=datetime.now(UTC))],
-            remaining=30,
-        ),
+async def test_unshown_backlog_stays_counted_as_new(
+    db_session: AsyncSession,
+    sample_data: tuple[models.Workspace, models.Peer],
+    monkeypatch: pytest.MonkeyPatch,
+):
+    # The guard now counts only rows through the cursor. Exercise the SQL
+    # with timestamp ties instead of supplying a mocked unfiltered count.
+    workspace, peer = sample_data
+    pair = {"observer": peer.name, "observed": peer.name}
+    monkeypatch.setattr(settings.DREAM, "BRIEF_MAX_NEW_CONCLUSIONS", 70)
+    db_session.add(models.Collection(workspace_name=workspace.name, **pair))
+    db_session.add_all(
+        models.Document(
+            workspace_name=workspace.name, **pair, level="explicit", content=f"fact {i}"
+        )
+        for i in range(100)
     )
-    schedule = AsyncMock()
-    with patch("src.dreamer.orchestrator.schedule_backlog_dream", new=schedule):
-        _, update = await _run_process_dream(result, {}, explicit_count=100)
+    await db_session.commit()
+    result = _result(True, True)
+    result.state = await load_dream_state(
+        workspace.name, **pair, include_work_list=True
+    )
+    with (
+        patch("src.dreamer.orchestrator.run_dream", new=AsyncMock(return_value=result)),
+        patch(
+            "src.dreamer.orchestrator.schedule_backlog_dream", new_callable=AsyncMock
+        ) as schedule,
+        patch(
+            "src.dreamer.orchestrator.crud.update_collection_internal_metadata",
+            wraps=crud.update_collection_internal_metadata,
+        ) as update,
+    ):
+        await process_dream(
+            DreamPayload(dream_type=DreamType.OMNI, **pair), workspace.name
+        )
     assert update.await_args is not None
     written = update.await_args.kwargs["update_data"]
     assert written["dream"]["last_dream_document_count"] == 70
     assert written["dream"]["work_list_backlog"] == 30
     assert NOTES_KEY not in written
     # Nothing else checks the pair until new conclusions arrive.
-    schedule.assert_awaited_once_with("w", observer="a", observed="a")
+    schedule.assert_awaited_once_with(workspace.name, **pair)
+    next_state = await load_dream_state(workspace.name, **pair, include_work_list=True)
+    assert next_state.work_list and len(next_state.work_list.items) == 30
 
 
 @pytest.mark.asyncio

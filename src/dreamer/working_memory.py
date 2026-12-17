@@ -81,9 +81,10 @@ class NoteEntry(BaseModel):
     updated_at: datetime.datetime
     run_id: str | None = None
 
-    def render(self) -> str:
+    def render(self, *, editable: bool = True) -> str:
         cited = f" (refs: {', '.join(f'id:{i}' for i in self.ids)})" if self.ids else ""
-        return f"- [{self.id}] {self.kind} ({self.specialist}): {self.text}{cited}"
+        label = f"[{self.id}] " if editable else ""
+        return f"- {label}{self.kind} ({self.specialist}): {self.text}{cited}"
 
 
 def entry_expired(entry: NoteEntry, dream_number: int) -> bool:
@@ -247,6 +248,14 @@ async def load_dream_state(
             since=since,
             limit=settings.DREAM.BRIEF_MAX_NEW_CONCLUSIONS,
         )
+        if not documents and cursor.position() is None:
+            # Preserve the previous lower bound even on an empty first page.
+            # A concurrent insert can have a transaction timestamp older than
+            # this read. Neither clock time nor dream completion is a safe bound.
+            start = since or datetime.datetime.min.replace(tzinfo=datetime.UTC)
+            cursor = cursor.model_copy(
+                update={"through_created_at": start, "through_id": ""}
+            )
         items: list[WorkItem] = []
         tokens = 0
         for doc in documents:
@@ -418,14 +427,16 @@ UPDATE_NOTES_TOOL: dict[str, Any] = {
         "Edit your working notes for this peer, which carry over to your next "
         "dream. Apply a list of operations, each changing one entry: `add` a new "
         "entry, `replace` an entry's text, or `remove` an entry. Your entries are "
-        "capped; a call that would grow them past the cap is rejected, so remove "
-        "or shorten entries first."
+        "capped. Use add without entry_id for your first note. Use only IDs from "
+        "your editable section or those returned by your own successful adds. "
+        "Other specialists' notes are read-only. One invalid operation rejects the whole call."
     ),
     "input_schema": {
         "type": "object",
         "properties": {
             "operations": {
                 "type": "array",
+                "minItems": 1,
                 "items": {
                     "type": "object",
                     "properties": {
@@ -446,7 +457,7 @@ UPDATE_NOTES_TOOL: dict[str, Any] = {
                         },
                         "entry_id": {
                             "type": "string",
-                            "description": "Entry to change, e.g. n3. Required for replace and remove.",
+                            "description": "Your editable note ID. Required only for replace and remove. Never use a conclusion ID.",
                         },
                     },
                     "required": ["op"],
@@ -458,11 +469,11 @@ UPDATE_NOTES_TOOL: dict[str, Any] = {
 }
 
 
-def notes_system_section(max_tokens: int) -> str:
+def notes_system_section(max_tokens: int, *, specialist: str) -> str:
     """System-prompt section explaining the notes and their kinds."""
     return f"""## WORKING NOTES
 
-You keep short notes for this peer that carry over to your next dream. Edit them with `update_notes`, one entry at a time. Each entry shows which specialist wrote it; you can see every entry, but you can only replace or remove your own.
+You are the {specialist} specialist. Keep short notes for your next dream with `update_notes`. Only you can edit your {specialist} notes. When another specialist's note needs follow-up, add your own note and leave theirs unchanged.
 - `pending`: a write you decided on but could not make. The next dream must make it or discard it. Dropped after {PENDING_TTL_DREAMS} dreams if unresolved.
 - `open`: something to check next time, such as a conflict waiting on more evidence.
 - `covered`: ground you reviewed and found nothing to update, so the next dream can skip it. Expires after {COVERED_TTL_DREAMS} dreams.
@@ -498,6 +509,14 @@ class _NotesEdit:
     pending_removed: int = 0
 
 
+class _NoteOwnershipError(ValueError):
+    """The requested change belongs to a different specialist."""
+
+
+class _UnknownNoteError(ValueError):
+    """The supplied entry id is absent or stale."""
+
+
 def _require_own(entry: NoteEntry, specialist: str, index: int) -> None:
     """Reject an edit to another specialist's entry.
 
@@ -505,9 +524,9 @@ def _require_own(entry: NoteEntry, specialist: str, index: int) -> None:
     state; one rewriting the other's entry would lose that state.
     """
     if entry.specialist != specialist:
-        raise ValueError(
+        raise _NoteOwnershipError(
             f"operation {index}: entry {entry.id} belongs to {entry.specialist}; "
-            + "you can only replace or remove your own entries"
+            + "you can only replace or remove your own entries. Use add without entry_id for a new note"
         )
 
 
@@ -562,7 +581,7 @@ def apply_note_operations(
             edit.added.append(entry.id)
         elif op == "replace":
             if not isinstance(entry_id, str) or entry_id not in by_id:
-                raise ValueError(f"operation {index}: no entry {entry_id!r}")
+                raise _UnknownNoteError(f"operation {index}: no entry {entry_id!r}")
             _require_own(by_id[entry_id], specialist, index)
             if not isinstance(text, str) or not text.strip():
                 raise ValueError(f"operation {index}: replace needs text")
@@ -575,7 +594,7 @@ def apply_note_operations(
             edit.replaced.append(entry_id)
         elif op == "remove":
             if not isinstance(entry_id, str) or entry_id not in by_id:
-                raise ValueError(f"operation {index}: no entry {entry_id!r}")
+                raise _UnknownNoteError(f"operation {index}: no entry {entry_id!r}")
             _require_own(by_id[entry_id], specialist, index)
             removed_entry = by_id.pop(entry_id)
             updated.remove(removed_entry)
@@ -702,27 +721,26 @@ def format_notes(entries: list[NoteEntry], *, specialist: str) -> str:
     Every specialist's entries are shown, but `specialist` is asked to resolve
     only its own pending entries, since it can't edit the others.
     """
-    if not entries:
-        return (
-            "## YOUR NOTES FROM EARLIER DREAMS\n\n"
-            + "You have no notes yet. Add them with `update_notes` as you work."
-        )
     ordered = sorted(entries, key=lambda entry: _KIND_ORDER[entry.kind])
-    resume = ""
-    if any(
-        entry.kind == "pending" and entry.specialist == specialist for entry in entries
-    ):
-        resume = (
-            f" Resolve every pending entry marked ({specialist}) before new work: "
-            + "make the write if it still holds, then remove the entry; otherwise "
-            + "just remove it."
+    own = _own(ordered, specialist)
+    others = [entry for entry in ordered if entry.specialist != specialist]
+    lines = [
+        "## YOUR NOTES FROM EARLIER DREAMS",
+        "Treat these as hints to check, not facts.",
+        f"### Editable by you ({specialist})",
+    ]
+    if not own:
+        lines.append("No editable notes yet. Start with op=add and omit entry_id.")
+    if any(entry.kind == "pending" for entry in own):
+        lines.append(
+            f"Resolve every pending entry marked ({specialist}) before new work. "
+            "Make the write if it still holds, then remove the entry. Otherwise just remove it."
         )
-    return (
-        "## YOUR NOTES FROM EARLIER DREAMS\n\n"
-        + "These are the dreamer's notes from earlier dreams: hints to check, not "
-        + f"facts.{resume}\n\n"
-        + "\n".join(entry.render() for entry in ordered)
-    )
+    lines.extend(entry.render() for entry in own)
+    if others:
+        lines.append("### Read-only context from other specialists")
+        lines.extend(entry.render(editable=False) for entry in others)
+    return "\n".join(lines)
 
 
 async def load_map_entries(
@@ -754,12 +772,16 @@ async def load_map_entries(
     ]
 
 
-_NOTES_RESET_ERROR = (
-    "ERROR: your notes were reset during this dream, so they can't be edited "
-    + "until the next one. No notes were changed."
-)
+def _notes_error(code: str, message: str) -> ToolResult:
+    return ToolResult(
+        content=f"ERROR: {message}. No notes were changed.",
+        metadata={"is_error": True, "error_code": code},
+    )
 
-NotesHandler = Callable[[Any, dict[str, Any]], Coroutine[Any, Any, ToolResult | str]]
+
+_NOTES_RESET_MESSAGE = "your notes were reset during this dream, so they can't be edited until the next one"
+
+NotesHandler = Callable[[Any, dict[str, Any]], Coroutine[Any, Any, ToolResult]]
 
 
 def make_update_notes_handler(
@@ -779,13 +801,13 @@ def make_update_notes_handler(
     hold the old notes and would write them back.
     """
 
-    async def handle(ctx: Any, tool_input: dict[str, Any]) -> ToolResult | str:
+    async def handle(ctx: Any, tool_input: dict[str, Any]) -> ToolResult:
         async with tracked_db("dream.notes_read", read_only=True) as db:
             stored = await crud.get_collection_internal_metadata_value(
                 db, ctx.workspace_name, ctx.observer, ctx.observed, NOTES_KEY
             )
         if parse_epoch(stored) != epoch:
-            return _NOTES_RESET_ERROR
+            return _notes_error("epoch_reset", _NOTES_RESET_MESSAGE)
         current = [
             entry
             for entry in parse_entries(stored)
@@ -800,23 +822,28 @@ def make_update_notes_handler(
                 dream_number=dream_number,
                 now=datetime.datetime.now(datetime.UTC),
             )
+        except _NoteOwnershipError as e:
+            return _notes_error("ownership", str(e))
+        except _UnknownNoteError as e:
+            return _notes_error("unknown_entry", str(e))
         except ValueError as e:
-            return f"ERROR: {e}. No notes were changed."
+            return _notes_error("invalid_operation", str(e))
 
         cap = notes_share_tokens()
         size = notes_tokens(_own(updated, specialist))
         # An edit that shrinks the entries is let through even over the cap,
         # so they can still be trimmed after the cap is lowered.
         if size > cap and size > notes_tokens(_own(current, specialist)):
-            return (
-                f"ERROR: your entries would be {size} tokens, over the cap of "
-                + f"{cap}. Remove or shorten entries first. No notes were changed."
+            return _notes_error(
+                "token_limit",
+                f"your entries would be {size} tokens, over the cap of "
+                + f"{cap}. Remove or shorten entries first",
             )
 
         if not await _store_entries(
             ctx.workspace_name, ctx.observer, ctx.observed, updated, epoch=epoch
         ):
-            return _NOTES_RESET_ERROR
+            return _notes_error("epoch_reset", _NOTES_RESET_MESSAGE)
         changes = [
             f"{label} {', '.join(ids)}"
             for label, ids in (

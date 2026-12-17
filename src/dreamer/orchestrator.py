@@ -21,7 +21,7 @@ from typing import Any
 
 import sentry_sdk
 from nanoid import generate as generate_nanoid
-from sqlalchemy import func, select
+from sqlalchemy import func, literal, select, tuple_
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src import crud, models
@@ -426,6 +426,14 @@ async def run_dream(
                     specialists_run=["deduction", "induction"],
                     deduction_success=deduction_success,
                     induction_success=induction_success,
+                    partial_success=(
+                        deduction_success != induction_success
+                        or any(
+                            result.partial_success
+                            for result in (deduction_result, induction_result)
+                            if result is not None
+                        )
+                    ),
                     surprisal_enabled=settings.DREAM.SURPRISAL.ENABLED,
                     surprisal_conclusion_count=surprisal_observation_count,
                     total_iterations=total_iterations,
@@ -586,6 +594,9 @@ async def run_card_refresh_dream(
                     specialists_run=["card_refresh"],
                     deduction_success=specialist_success,
                     induction_success=False,
+                    partial_success=bool(
+                        specialist_result and specialist_result.partial_success
+                    ),
                     surprisal_enabled=False,
                     surprisal_conclusion_count=0,
                     total_iterations=(
@@ -690,7 +701,7 @@ async def _advance_dream_guard_pair(
     observed: str,
     now_iso: str,
     *,
-    backlog: int = 0,
+    through: tuple[datetime, str] | None = None,
     follow_up: int = 0,
 ) -> None:
     """Advance ``last_dream_at`` / ``last_dream_document_count`` after a dream.
@@ -724,12 +735,17 @@ async def _advance_dream_guard_pair(
             models.Document.level == "explicit",
             models.Document.deleted_at.is_(None),
         )
+        # A concurrent deriver can add observations while a dream runs. Match
+        # the exact keyset consumed by the work list, including timestamp ties.
+        if through is not None:
+            count_stmt = count_stmt.where(
+                tuple_(models.Document.created_at, models.Document.id)
+                <= tuple_(literal(through[0]), literal(through[1]))
+            )
         current_explicit_count = int(await db.scalar(count_stmt) or 0)
         dream_meta = dict(collection.internal_metadata.get("dream", {}))
         dream_meta["last_dream_at"] = now_iso
-        dream_meta["last_dream_document_count"] = max(
-            0, current_explicit_count - backlog
-        )
+        dream_meta["last_dream_document_count"] = current_explicit_count
         dream_meta[WORK_LIST_BACKLOG_KEY] = follow_up
         await crud.update_collection_internal_metadata(
             db,
@@ -792,12 +808,14 @@ DREAM: {payload.dream_type} documents for {workspace_name}/{payload.observer}/{p
                     # still sees them as new, and a follow-up dream is
                     # scheduled for them below.
                     backlog = 0
+                    through = None
                     if result.state is not None:
-                        _, backlog = plan_cursor_move(
+                        next_cursor, backlog = plan_cursor_move(
                             result.state,
                             any_specialist_succeeded=any_succeeded,
                             all_specialists_succeeded=all_succeeded,
                         )
+                        through = next_cursor.position()
                     # When nothing ran, the next dream waits for new
                     # conclusions rather than retrying on a timer.
                     follow_up = backlog if any_succeeded else 0
@@ -808,7 +826,7 @@ DREAM: {payload.dream_type} documents for {workspace_name}/{payload.observer}/{p
                         payload.observer,
                         payload.observed,
                         datetime.now(UTC).isoformat(),
-                        backlog=backlog,
+                        through=through,
                         follow_up=follow_up,
                     )
 

@@ -22,7 +22,7 @@ import pytest_asyncio
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from src import models, schemas
+from src import crud, models, schemas
 from src.crud.representation import RepresentationManager
 from src.dreamer.profile import PROFILE_SECTIONS, compress_profile, profile_prompt
 
@@ -231,13 +231,55 @@ class TestCompressProfile:
         assert profile.truncated is True
         # Coverage starts at the carried profile's oldest, not at the window.
         assert profile.oldest == "2025-06-01"
-        assert profile.observation_count == 12, "10 carried + 2 in the window"
+        assert profile.observation_count == 4, "overlapping inputs must not accumulate"
 
         assert mock_call.await_args is not None
         prompt = mock_call.await_args.kwargs["prompt"]
         assert "<previous_profile>" in prompt
         assert "很早就存在的事" in prompt
         assert "[2026-01-03]" in prompt and "[2026-01-04]" in prompt
+
+    async def test_legacy_count_and_repeated_duplicate_heavy_windows(
+        self, db_session: AsyncSession, profile_collection: models.Collection
+    ):
+        c = profile_collection
+        await _add_documents(db_session, c, ["a", "b", "c", "\t "] + [" c\u3000"] * 12)
+        await _seed_profile(db_session, c, text="prior", observation_count=99)
+        peer = await _load_peer(db_session, c)
+        peer.internal_metadata = {
+            **peer.internal_metadata,
+            "profile": {
+                **peer.internal_metadata["profile"],
+                "compressed_at": "2026-01-02T12:00:00Z",
+                "truncated": True,
+            },
+        }
+        await db_session.commit()
+        legacy = await crud.get_peer_profile(
+            db_session, c.workspace_name, peer_name=c.observed
+        )
+        assert legacy and legacy.observation_count == 2 and legacy.text == "prior"
+        assert (await _load_peer(db_session, c)).internal_metadata["profile"][
+            "observation_count"
+        ] == 99
+        with (
+            patch("src.dreamer.profile.settings.PROFILE.MAX_INPUT_OBSERVATIONS", 2),
+            patch(
+                "src.dreamer.profile.honcho_llm_call",
+                new=AsyncMock(return_value=_llm_response()),
+            ) as call,
+        ):
+            for _ in range(2):
+                profile = await compress_profile(
+                    c.workspace_name, c.observer, c.observed
+                )
+                assert profile and profile.truncated and profile.observation_count == 3
+                assert call.await_args is not None
+                prompt = call.await_args.kwargs["prompt"]
+                assert '<observations count="2">' in prompt
+                assert "[2026-01-02] b" in prompt and "[2026-01-16] c" in prompt
+        stored = await _read_stored_profile(db_session, c)
+        assert stored and stored.observation_count == 3
 
     async def test_untruncated_run_does_not_feed_previous_profile(
         self, db_session: AsyncSession, profile_collection: models.Collection

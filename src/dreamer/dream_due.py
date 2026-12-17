@@ -17,6 +17,8 @@ from src.dreamer.dream_scheduler import (
     DreamWindow,
     clamp_wake_to_window,
     effective_dream_window,
+    get_dream_scheduler,
+    window_release_time,
 )
 from src.schemas import DreamType
 from src.utils.config_helpers import get_configuration
@@ -36,6 +38,18 @@ class DueDreamCandidate:
     session_name: str
     documents_since_last_dream: int
     document_threshold: int
+
+    @property
+    def work_unit_key(self) -> str:
+        return construct_work_unit_key(
+            self.workspace_name,
+            {
+                "task_type": "dream",
+                "observer": self.observer,
+                "observed": self.observed,
+                "dream_type": self.dream_type.value,
+            },
+        )
 
 
 def _is_ignored_observed(peer_name: str) -> bool:
@@ -160,25 +174,17 @@ async def find_due_dreams(
             continue
 
         for dream_type in dream_types:
-            work_unit_key = construct_work_unit_key(
-                workspace_name,
-                {
-                    "task_type": "dream",
-                    "observer": observer,
-                    "observed": observed,
-                    "dream_type": dream_type.value,
-                },
+            candidate = DueDreamCandidate(
+                workspace_name=workspace_name,
+                observer=observer,
+                observed=observed,
+                dream_type=dream_type,
+                session_name=newest_session_name,
+                documents_since_last_dream=since_last_dream,
+                document_threshold=threshold,
             )
-            candidates[work_unit_key] = (
-                DueDreamCandidate(
-                    workspace_name=workspace_name,
-                    observer=observer,
-                    observed=observed,
-                    dream_type=dream_type,
-                    session_name=newest_session_name,
-                    documents_since_last_dream=since_last_dream,
-                    document_threshold=threshold,
-                ),
+            candidates[candidate.work_unit_key] = (
+                candidate,
                 max(newest_created_at, backlog_since)
                 if backlog_since is not None
                 else newest_created_at,
@@ -245,9 +251,16 @@ async def enqueue_due_dreams(*, now: datetime | None = None) -> int:
         return 0
 
     enqueued = 0
+    scheduler = get_dream_scheduler()
     for candidate in due:
+        # Recovery only. An existing timer may still be waiting on activity
+        # or may already be committing the same dream.
+        if scheduler is not None:
+            pending = scheduler.pending_dreams.get(candidate.work_unit_key)
+            if pending is not None and not pending.done():
+                continue
         try:
-            await enqueue_dream(
+            inserted = await enqueue_dream(
                 candidate.workspace_name,
                 candidate.observer,
                 candidate.observed,
@@ -259,7 +272,8 @@ async def enqueue_due_dreams(*, now: datetime | None = None) -> int:
                 documents_since_last_dream_at_schedule=candidate.documents_since_last_dream,
                 document_threshold=candidate.document_threshold,
             )
-            enqueued += 1
+            if inserted:
+                enqueued += 1
         except Exception:
             logger.warning(
                 "Failed to compensate-enqueue dream for %s/%s/%s",
@@ -331,6 +345,10 @@ async def _filter_with_dreams_enabled(
                 cast(dict[str, Any] | None, session.h_metadata) if session else None
             )
             if not _is_in_dream_window(window, current_time):
+                continue
+            if window is not None and current_time < window_release_time(
+                window, current_time, candidate.work_unit_key
+            ):
                 continue
         enabled.append(candidate)
     return enabled

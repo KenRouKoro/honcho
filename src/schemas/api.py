@@ -552,8 +552,8 @@ class PeerProfile(BaseModel):
     observation_count: int = Field(
         default=0,
         description=(
-            "本次压缩覆盖的 explicit 观察条数。"
-            "截断续压时含上一版画像间接覆盖的部分（累积值，是下界而非精确计数）。"
+            "本次压缩时可用的有效 explicit 观察总数，跨观察者按去除首尾空白后的内容去重。"
+            "截断时实际送入模型的条数小于此值。"
         ),
     )
     oldest: str = Field(default="", description="覆盖范围的最早日期（ISO date）")

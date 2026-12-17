@@ -2,7 +2,7 @@ import logging
 import re
 from typing import Any, Literal
 
-from sqlalchemy import exists, insert, select
+from sqlalchemy import exists, func, insert, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src import crud, models, schemas
@@ -566,9 +566,9 @@ async def enqueue_dream(
     documents_since_last_dream_at_schedule: int | None = None,
     document_threshold: int | None = None,
     rebuild: bool = False,
-) -> None:
+) -> bool:
     """
-    Enqueue a dream task for immediate processing by the deriver.
+    Enqueue a dream task for immediate processing. Return True only on insert.
 
     Does not touch collection.internal_metadata["dream"] — both guard fields
     are written atomically in process_dream on successful completion.
@@ -622,45 +622,31 @@ async def enqueue_dream(
             )
 
             work_unit_key = dream_record["work_unit_key"]
-
-            in_progress_check = select(
-                exists(
-                    select(models.ActiveQueueSession.id).where(
-                        models.ActiveQueueSession.work_unit_key == work_unit_key
-                    )
+            # A timer, a recovery scan and a manual request may race on a
+            # missing row. Serialize the checks and insert for just this key.
+            await db_session.execute(
+                select(
+                    func.pg_advisory_xact_lock(func.hashtextextended(work_unit_key, 0))
                 )
             )
-            is_in_progress = await db_session.scalar(in_progress_check)
 
-            if is_in_progress:
-                logger.debug(
-                    "Skipping dream enqueue - already in progress: %s/%s/%s (type: %s)",
-                    workspace_name,
-                    observer,
-                    observed,
-                    dream_type.value,
-                )
-                return
-
-            pending_check = select(
-                exists(
-                    select(QueueItem.id).where(
-                        QueueItem.work_unit_key == work_unit_key,
-                        QueueItem.processed == False,  # noqa: E712
-                    )
+            # Read both states from the same snapshot after taking the lock.
+            active = exists(
+                select(models.ActiveQueueSession.id).where(
+                    models.ActiveQueueSession.work_unit_key == work_unit_key
                 )
             )
-            is_pending = await db_session.scalar(pending_check)
-
-            if is_pending:
-                logger.debug(
-                    "Dream already pending in queue: %s/%s/%s (type: %s)",
-                    workspace_name,
-                    observer,
-                    observed,
-                    dream_type.value,
+            pending = exists(
+                select(QueueItem.id).where(
+                    QueueItem.work_unit_key == work_unit_key,
+                    ~QueueItem.processed,
                 )
-                return
+            )
+            if await db_session.scalar(select(active | pending)):
+                logger.debug(
+                    "Skipping active or pending dream (type: %s)", dream_type.value
+                )
+                return False
 
             stmt = insert(QueueItem).returning(QueueItem)
             await db_session.execute(stmt, [dream_record])
@@ -673,6 +659,7 @@ async def enqueue_dream(
                 observed,
                 dream_type.value,
             )
+            return True
 
         except Exception as e:
             logger.exception("Failed to enqueue dream task!")

@@ -387,3 +387,74 @@ class TestWorkListBacklog:
         collection = await self._dreamed(db_session, sample_data, backlog=5)
         await _insert_dream_item(db_session, collection, age_minutes=1, processed=False)
         assert await count_due_dreams(db_session) == 0
+
+
+@pytest.mark.asyncio
+async def test_due_scan_respects_stable_session_window_and_existing_timer(
+    db_session: AsyncSession,
+    sample_data: tuple[models.Workspace, models.Peer],
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from unittest.mock import AsyncMock, Mock
+
+    from src.config import settings
+    from src.dreamer.dream_due import enqueue_due_dreams, find_due_dreams
+    from src.dreamer.dream_scheduler import DreamWindow, window_release_time
+
+    monkeypatch.setattr(settings.DREAM, "WINDOW_JITTER_MINUTES", 180)
+    collection = await _make_collection(db_session, sample_data)
+    session = models.Session(
+        workspace_name=collection.workspace_name,
+        name=f"late-{generate_nanoid()}",
+        h_metadata={
+            "dream_window": {"start_hour": 22, "end_hour": 6, "timezone": "UTC"}
+        },
+    )
+    db_session.add(session)
+    await db_session.commit()
+    await _insert_docs(
+        db_session,
+        collection,
+        "explicit",
+        60,
+        age_minutes=120,
+        session_name=session.name,
+    )
+    opening = (_now() + datetime.timedelta(days=1)).replace(
+        hour=22, minute=0, second=0, microsecond=0
+    )
+    window = DreamWindow(22, 6, "UTC")
+    [candidate] = await find_due_dreams(db_session, now=opening)
+    due = window_release_time(window, opening, candidate.work_unit_key)
+    assert opening < due < opening + datetime.timedelta(hours=3)
+    assert due == window_release_time(
+        window, opening + datetime.timedelta(hours=4), candidate.work_unit_key
+    )
+    # Several collections in one session must not all release together.
+    assert len({window_release_time(window, opening, str(i)) for i in range(12)}) == 12
+    assert not await find_due_dreams(
+        db_session, check_allowed_window=True, now=due - datetime.timedelta(seconds=1)
+    )
+    assert await find_due_dreams(db_session, check_allowed_window=True, now=due) == [
+        candidate
+    ]
+    assert not await find_due_dreams(
+        db_session, check_allowed_window=True, now=opening + datetime.timedelta(hours=8)
+    )
+    scheduler = Mock()
+    timer = Mock()
+    timer.done.return_value = False
+    scheduler.pending_dreams = {candidate.work_unit_key: timer}
+    with (
+        patch("src.dreamer.dream_due.get_dream_scheduler", return_value=scheduler),
+        patch("src.deriver.enqueue.enqueue_dream", new_callable=AsyncMock) as enqueue,
+    ):
+        assert await enqueue_due_dreams(now=due) == 0
+        scheduler.pending_dreams.clear()
+        enqueue.return_value = True
+        assert await enqueue_due_dreams(now=due) == 1
+        assert enqueue.await_args.kwargs["session_scoped"] is False
+    monkeypatch.setattr(settings.DREAM, "WINDOW_JITTER_MINUTES", 0)
+    assert await find_due_dreams(
+        db_session, check_allowed_window=True, now=opening
+    ) == [candidate]

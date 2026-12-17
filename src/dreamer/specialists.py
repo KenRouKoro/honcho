@@ -109,6 +109,7 @@ class SpecialistResult:
     duration_ms: float
     success: bool
     content: str
+    partial_success: bool = False
 
 
 # Tool names to exclude when peer card creation is disabled
@@ -479,6 +480,9 @@ The target observee has no peer card yet. {self.empty_peer_card_instruction}
         peer_card_updated = False
         search_tool_calls_count = 0
         refused_search_count = 0
+        tool_error_count = 0
+        notes_error_count = 0
+        partial_tool_calls = 0
         notes_added = 0
         notes_replaced = 0
         notes_removed = 0
@@ -563,7 +567,9 @@ The target observee has no peer card yet. {self.empty_peer_card_instruction}
             if working_memory:
                 system_prompt += "\n\n" + budget_system_section(max_iterations, window)
             if notes_enabled:
-                system_prompt += "\n\n" + notes_system_section(notes_share_tokens())
+                system_prompt += "\n\n" + notes_system_section(
+                    notes_share_tokens(), specialist=self.name
+                )
             work_list_shown = working_memory and work_list is not None
             user_prompt = self.build_user_prompt(
                 observed=observed,
@@ -735,6 +741,12 @@ The target observee has no peer card yet. {self.empty_peer_card_instruction}
                     # Cast to the expected dict shape to silence the partial-known
                     # warning without losing runtime safety.
                     meta_dict = cast(dict[str, Any], meta_any)
+                    if meta_dict.get("is_error"):
+                        tool_error_count += 1
+                        if tool_name_any == "update_notes":
+                            notes_error_count += 1
+                    elif meta_dict.get("rejected_count"):
+                        partial_tool_calls += 1
                     created_val: Any = meta_dict.get("created_count") or 0
                     deleted_val: Any = meta_dict.get("deleted_count") or 0
                     created_observation_count += int(created_val)
@@ -762,7 +774,18 @@ The target observee has no peer card yet. {self.empty_peer_card_instruction}
                         elif "deleted_count" in meta_dict:
                             deleted_counts_by_level.update(level_strs)
 
+            # A completed loop can have rejected attempts even after the model
+            # corrected its input. Never replay already committed writes.
             specialist_success = True
+            partial = bool(tool_error_count or partial_tool_calls)
+            if partial:
+                logger.warning(
+                    "Dream specialist=%s partial_success=true tool_errors=%d notes_errors=%d partial_tool_calls=%d",
+                    self.name,
+                    tool_error_count,
+                    notes_error_count,
+                    partial_tool_calls,
+                )
 
             return SpecialistResult(
                 run_id=run_id,
@@ -773,6 +796,7 @@ The target observee has no peer card yet. {self.empty_peer_card_instruction}
                 output_tokens=response.output_tokens,
                 duration_ms=duration_ms,
                 success=True,
+                partial_success=partial,
                 # A final call that only writes has no text; OpenAI returns
                 # None for it, and callers slice this.
                 content=response.content or "",
@@ -822,6 +846,11 @@ The target observee has no peer card yet. {self.empty_peer_card_instruction}
                         write_window_used=working_memory
                         and iterations >= max_iterations - window + 1,
                         refused_search_count=refused_search_count,
+                        tool_error_count=tool_error_count,
+                        notes_error_count=notes_error_count,
+                        partial_tool_calls=partial_tool_calls,
+                        partial_success=specialist_success
+                        and bool(tool_error_count or partial_tool_calls),
                         notes_added=notes_added,
                         notes_replaced=notes_replaced,
                         notes_removed=notes_removed,

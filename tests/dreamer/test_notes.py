@@ -192,8 +192,8 @@ async def test_handler_rejects_writes_over_the_cap(
         ctx,
         {"operations": [{"op": "add", "kind": "map", "text": "word " * 200}]},
     )
-    assert isinstance(result, str) and result.startswith("ERROR:")
-    assert "over the cap of 50" in result
+    assert result.metadata == {"is_error": True, "error_code": "token_limit"}
+    assert "over the cap of 50" in result.content
     assert parse_entries(await _stored(db_session, ctx)) == []
 
 
@@ -236,7 +236,7 @@ async def test_cap_is_shared_per_specialist_and_lets_edits_shrink(
     grow = await deduction(
         ctx, {"operations": [{"op": "add", "kind": "open", "text": "one more"}]}
     )
-    assert isinstance(grow, str) and grow.startswith("ERROR:")
+    assert grow.metadata["is_error"] and grow.content.startswith("ERROR:")
     # Induction still has its own share.
     added = await induction(
         ctx, {"operations": [{"op": "add", "kind": "open", "text": "a pattern"}]}
@@ -264,14 +264,20 @@ async def test_handler_reports_malformed_calls(
         specialist="deduction", run_id="r1", dream_number=1
     )
     result = await handle(ctx, {"operations": [{"op": "remove", "entry_id": "n5"}]})
-    assert isinstance(result, str)
-    assert result.startswith("ERROR: operation 1: no entry 'n5'")
+    assert result.metadata == {"is_error": True, "error_code": "unknown_entry"}
+    assert result.content.startswith("ERROR: operation 1: no entry 'n5'")
 
 
-async def _run(state: DreamState | None) -> tuple[Any, Any]:
+async def _run(
+    state: DreamState | None, calls: list[dict[str, Any]] | None = None
+) -> tuple[Any, Any]:
     llm_call = AsyncMock(
         return_value=HonchoLLMCallResponse(
-            content="DONE", input_tokens=1, output_tokens=1, finish_reasons=["stop"]
+            content="DONE",
+            input_tokens=1,
+            output_tokens=1,
+            finish_reasons=["stop"],
+            tool_calls_made=calls or [],
         )
     )
     make_executor = AsyncMock(return_value=AsyncMock())
@@ -313,6 +319,7 @@ async def test_notes_offer_the_tool():
     kwargs, resolver = await _run(DreamState(cursor=NotesCursor(dreams=2)))
     assert "update_notes" in [t["name"] for t in kwargs["tools"]]
     assert "## WORKING NOTES" in kwargs["messages"][0]["content"]
+    assert "You are the deduction specialist" in kwargs["messages"][0]["content"]
     assert resolver is not None and resolver("update_notes") is not None
 
 
@@ -490,7 +497,8 @@ async def test_notes_reset_mid_dream_refuses_writes(
         )
         result = await handle(ctx, operations)
 
-    assert isinstance(result, str) and "were reset during this dream" in result
+    assert result.metadata == {"is_error": True, "error_code": "epoch_reset"}
+    assert "were reset during this dream" in result.content
     if not reset_after_read:
         assert parse_entries(await _stored(db_session, ctx)) == []
 
@@ -581,3 +589,102 @@ async def test_loading_strips_dead_ids_but_keeps_the_entry(
     assert [(e.id, e.ids) for e in loaded.entries] == [("n1", [live_id])]
     assert (loaded.ids_stripped, loaded.dropped_for_missing_ids) == (1, 0)
     assert parse_entries(await _stored(db_session, ctx))[0].ids == [live_id]
+
+
+@pytest.mark.asyncio
+async def test_next_dream_can_follow_up_without_editing_other_notes(
+    db_session: AsyncSession,
+    sample_data: tuple[models.Workspace, models.Peer],
+    caplog: pytest.LogCaptureFixture,
+):
+    from src.dreamer.working_memory import (
+        advance_cursor,
+        format_notes,
+        load_dream_state,
+        load_notes_for_pass,
+    )
+    from src.llm.tool_loop import _execute_tool_calls
+    from src.utils.agent_tools import create_tool_executor
+
+    ctx = await _seed_collection(db_session, sample_data, {})
+    pair = {"observer": ctx.observer, "observed": ctx.observed}
+    first = await load_dream_state(ctx.workspace_name, **pair, include_work_list=True)
+    writer = make_update_notes_handler(
+        specialist="deduction", run_id="r1", dream_number=first.dream_number
+    )
+    await writer(
+        ctx,
+        {"operations": [{"op": "add", "kind": "pending", "text": "private-test-note"}]},
+    )
+    await advance_cursor(
+        ctx.workspace_name,
+        **pair,
+        state=first,
+        run_id="r1",
+        any_specialist_succeeded=True,
+        all_specialists_succeeded=True,
+    )
+
+    second = await load_dream_state(ctx.workspace_name, **pair, include_work_list=True)
+    assert second.dream_number == 2 and second.cursor.last_run_id == "r1"
+    loaded = await load_notes_for_pass(
+        ctx.workspace_name, **pair, dream_number=second.dream_number
+    )
+    own = format_notes(loaded.entries, specialist="deduction")
+    other = format_notes(loaded.entries, specialist="induction")
+    assert "[n1] pending" in own and "Resolve every pending" in own
+    assert "Read-only" in other and "private-test-note" in other
+    assert "[n1]" not in other and "op=add" in other
+
+    handler = make_update_notes_handler(
+        specialist="induction", run_id="r2", dream_number=second.dream_number
+    )
+    executor = await create_tool_executor(
+        ctx.workspace_name, **pair, handler_resolver=lambda _: handler
+    )
+    calls: list[dict[str, Any]] = []
+    results = await _execute_tool_calls(
+        [
+            {"name": "update_notes", "input": {"operations": [op]}}
+            for op in [
+                {"op": "remove", "entry_id": "n1"},
+                {"op": "add", "kind": "open", "text": "follow up"},
+                {"op": "replace", "entry_id": "n2", "text": "revised"},
+            ]
+        ],
+        executor,
+        calls,
+    )
+    assert results[0]["is_error"] and "belongs to deduction" in results[0]["result"]
+    assert all("is_error" not in result for result in results[1:])
+    assert calls[0]["tool_result_metadata"]["error_code"] == "ownership"
+    assert [e.text for e in parse_entries(await _stored(db_session, ctx))] == [
+        "private-test-note",
+        "revised",
+    ]
+    assert "reason=ownership" in caplog.text and "private-test-note" not in caplog.text
+    with patch("src.dreamer.specialists.emit") as emit:
+        await _run(
+            None,
+            calls
+            + [
+                {
+                    "tool_name": "create_observations",
+                    "tool_result_metadata": {"created_count": 1, "rejected_count": 2},
+                }
+            ],
+        )
+    event = emit.call_args.args[0]
+    assert event.success and event.partial_success
+    assert (
+        event.tool_error_count
+        == event.notes_error_count
+        == event.partial_tool_calls
+        == 1
+    )
+    assert (
+        event.created_observation_count
+        == event.notes_added
+        == event.notes_replaced
+        == 1
+    )

@@ -999,6 +999,7 @@ def mock_tracked_db(request: pytest.FixtureRequest):
         "src.crud.representation.tracked_db",
         "src.dreamer.orchestrator.tracked_db",
         "src.dreamer.dream_scheduler.tracked_db",
+        "src.dreamer.dream_due.tracked_db",
         "src.dialectic.chat.tracked_db",
         "src.utils.summarizer.tracked_db",
         "src.webhooks.events.tracked_db",

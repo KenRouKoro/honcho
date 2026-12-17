@@ -132,6 +132,13 @@ dialectic_calls_counter = NamespacedCounter(
     ["namespace", "workspace_name", "reasoning_level"],
 )
 
+deriver_queue_wait_seconds = NamespacedHistogram(
+    "deriver_queue_wait_seconds",
+    "Age of the oldest pending item when a work unit is claimed, by task type",
+    ["namespace", "task_type"],
+    buckets=(0.5, 1, 2, 5, 10, 20, 30, 60, 120, 300, 600, 1200, 1800, 3600),
+)
+
 deriver_queue_items_processed_counter = NamespacedCounter(
     "deriver_queue_items_processed",
     "Total deriver queue items processed",
@@ -377,6 +384,12 @@ class PrometheusMetrics:
             ).inc()
         except Exception as e:
             self._handle_metric_error("record_dialectic_call", e)
+
+    def record_queue_wait(self, *, task_type: str, seconds: float) -> None:
+        try:
+            deriver_queue_wait_seconds.labels(task_type=task_type).observe(seconds)
+        except Exception as e:
+            self._handle_metric_error("record_queue_wait", e)
 
     def record_deriver_queue_item(
         self,

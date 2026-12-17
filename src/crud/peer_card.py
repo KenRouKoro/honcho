@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import logging
+from datetime import datetime
 from typing import Any, cast
 
-from sqlalchemy import select, update
+from sqlalchemy import func, select, update
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.sql.selectable import Subquery
 
 from src import exceptions, models, schemas
 from src.cache.client import safe_cache_delete
@@ -208,6 +210,30 @@ def construct_peer_card_label(*, observer: str, observed: str) -> str:
 PROFILE_LABEL = "profile"
 
 
+def profile_observations(
+    workspace_name: str, observed: str, *, through: datetime | None = None
+) -> Subquery:
+    """One live explicit row per stripped text, across the peer's observers."""
+    doc = models.Document
+    # Match str.strip(), including ideographic spaces in CJK messages.
+    whitespace = "\t\n\v\f\r\x1c\x1d\x1e\x1f \x85\xa0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000"
+    content = func.btrim(doc.content, whitespace).label("content")
+    stmt = (
+        select(content, func.max(doc.created_at).label("created_at"))
+        .where(
+            doc.workspace_name == workspace_name,
+            doc.observed == observed,
+            doc.level == "explicit",
+            doc.deleted_at.is_(None),
+            content != "",
+        )
+        .group_by(content)
+    )
+    if through is not None:
+        stmt = stmt.where(doc.created_at <= through)
+    return stmt.subquery()
+
+
 async def get_peer_profile(
     db: AsyncSession,
     workspace_name: str,
@@ -232,7 +258,7 @@ async def get_peer_profile(
     if not isinstance(raw, dict):
         return None
     try:
-        return schemas.PeerProfile.model_validate(raw)
+        profile = schemas.PeerProfile.model_validate(raw)
     except Exception:
         # 存量/手改数据形态不符时不该让读取路径炸掉——画像只是增强信息。
         logger.warning(
@@ -241,6 +267,20 @@ async def get_peer_profile(
             workspace_name,
         )
         return None
+
+    # Older truncated profiles accumulated overlapping windows. Repair the
+    # displayed count only. The next normal compression replaces this payload.
+    if profile.truncated and raw.get("count_basis") != "distinct_explicit":
+        try:
+            cutoff = datetime.fromisoformat(profile.compressed_at)
+        except ValueError:
+            return profile
+        if cutoff.tzinfo is not None:
+            source = profile_observations(workspace_name, peer_name, through=cutoff)
+            profile.observation_count = int(
+                await db.scalar(select(func.count()).select_from(source)) or 0
+            )
+    return profile
 
 
 async def set_peer_profile(
@@ -275,7 +315,12 @@ async def set_peer_profile(
         .where(models.Peer.name == peer_name)
         .values(
             internal_metadata=models.Peer.internal_metadata.op("||")(
-                {PROFILE_LABEL: profile.model_dump(mode="json")}
+                {
+                    PROFILE_LABEL: {
+                        **profile.model_dump(mode="json"),
+                        "count_basis": "distinct_explicit",
+                    }
+                }
             )
         )
     )

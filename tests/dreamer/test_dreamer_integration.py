@@ -7,6 +7,7 @@ collection's internal_metadata on successful dreams — and critically,
 does NOT land on failures or exceptions.
 """
 
+import asyncio
 import logging
 from datetime import datetime, timedelta
 from typing import Any
@@ -80,6 +81,77 @@ async def _get_dream_metadata(
     refreshed = (await db_session.execute(stmt)).scalar_one()
     dream_meta: dict[str, Any] = refreshed.internal_metadata.get("dream", {})
     return dream_meta
+
+
+@pytest.mark.asyncio
+async def test_concurrent_enqueues_share_one_pending_dream(
+    db_session: AsyncSession, seeded_collection: models.Collection
+):
+    c = seeded_collection
+    inserted = await asyncio.gather(
+        *(
+            enqueue_dream(
+                c.workspace_name,
+                c.observer,
+                c.observed,
+                DreamType.OMNI,
+                trigger_reason=reason,
+            )
+            for reason in ["idle_timeout", "reconciler_due_scan", "manual"]
+        )
+    )
+    assert sum(inserted) == 1
+    queued = (
+        await db_session.scalars(
+            select(models.QueueItem).where(
+                models.QueueItem.workspace_name == c.workspace_name,
+                models.QueueItem.task_type == "dream",
+                ~models.QueueItem.processed,
+            )
+        )
+    ).all()
+    assert len(queued) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("initial", [0, 1])
+async def test_dream_completion_leaves_concurrent_observations_for_next_run(
+    db_session: AsyncSession,
+    seeded_collection: models.Collection,
+    initial: int,
+):
+    from src.dreamer.working_memory import load_dream_state
+
+    c = seeded_collection
+    pair = {"observer": c.observer, "observed": c.observed}
+
+    def observation(name: str) -> models.Document:
+        return models.Document(
+            content=name, level="explicit", workspace_name=c.workspace_name, **pair
+        )
+
+    if initial:
+        db_session.add(observation("already shown"))
+        await db_session.commit()
+    result = _make_dream_result()
+    result.state = await load_dream_state(
+        c.workspace_name, **pair, include_work_list=True
+    )
+    db_session.add(observation("arrived during dream"))
+    await db_session.commit()
+    with patch(
+        "src.dreamer.orchestrator.run_dream", new=AsyncMock(return_value=result)
+    ):
+        await process_dream(
+            DreamPayload(dream_type=DreamType.OMNI, **pair), c.workspace_name
+        )
+    meta = await _get_dream_metadata(db_session, c)
+    assert meta["last_dream_document_count"] == initial
+    assert meta["work_list_backlog"] == 0
+    state = await load_dream_state(c.workspace_name, **pair, include_work_list=True)
+    assert state.work_list and [item.content for item in state.work_list.items] == [
+        "arrived during dream"
+    ]
 
 
 class TestLastDreamAtCompletionWrite:

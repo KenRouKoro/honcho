@@ -21,6 +21,19 @@ This release advances the fork from `c8b2f4a1d9e3` to `920fda077c7e`.
 The reconciler moves legacy conclusion links in batches. Older conclusions
 without message citations remain uncited.
 
+The deriver defaults to two workers. Dreams and reconciliation share at most
+one slot per process, leaving capacity for message processing. An explicit
+`DERIVER_WORKERS=1` serializes all work. Deferred timers and recovery scans
+use the same per-collection offset within each local dream window. Check
+`Queue claim` logs or the `deriver_queue_wait_seconds` histogram for the
+age of the oldest pending item at pickup, including batching time.
+
+Specialists can read each other's notes and edit their own. A completed pass
+with rejected or partially applied tool calls logs `partial_success=true`,
+even if a later call succeeded. Committed changes remain in place.
+Profile counts use the distinct live explicit observations before truncation.
+Legacy truncated profiles recalculate the count at read time until refreshed.
+
 The following endpoints are relative to `/v3/workspaces/{workspace_id}`.
 
 - Follow `source_ids` and `source_message_ids` from `GET /conclusions/{conclusion_id}`.

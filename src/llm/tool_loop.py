@@ -343,7 +343,7 @@ async def _execute_tool_calls(
 ) -> list[dict[str, Any]]:
     """Run one response's tool calls in order.
 
-    Successful calls are appended to `all_tool_calls`. Returns the results to
+    All attempted calls are appended to `all_tool_calls`. Returns the results to
     send back to the model.
     """
     tool_results: list[dict[str, Any]] = []
@@ -364,35 +364,29 @@ async def _execute_tool_calls(
 
         try:
             tool_result = await tool_executor(tool_name, tool_input)
-            # Stash ToolResult.metadata on all_tool_calls so
-            # specialist rollups can read created/deleted observation
-            # counts without round-tripping through the event store.
             tool_result_metadata = get_last_tool_metadata()
-            tool_results.append(
-                {
-                    "tool_id": tool_id,
-                    "tool_name": tool_name,
-                    "result": tool_result,
-                }
-            )
-            all_tool_calls.append(
-                {
-                    "tool_name": tool_name,
-                    "tool_input": tool_input,
-                    "tool_result": tool_result,
-                    "tool_result_metadata": tool_result_metadata,
-                }
-            )
         except Exception as e:
-            logger.error(f"Tool execution failed for {tool_name}: {e}")
-            tool_results.append(
-                {
-                    "tool_id": tool_id,
-                    "tool_name": tool_name,
-                    "result": f"Error: {str(e)}",
-                    "is_error": True,
-                }
+            logger.error(
+                "Tool execution failed for %s (%s)", tool_name, type(e).__name__
             )
+            tool_result = f"Error: {e}"
+            tool_result_metadata = {"is_error": True, "error_code": "exception"}
+        tool_results.append(
+            {
+                "tool_id": tool_id,
+                "tool_name": tool_name,
+                "result": tool_result,
+                **({"is_error": True} if tool_result_metadata.get("is_error") else {}),
+            }
+        )
+        all_tool_calls.append(
+            {
+                "tool_name": tool_name,
+                "tool_input": tool_input,
+                "tool_result": tool_result,
+                "tool_result_metadata": tool_result_metadata,
+            }
+        )
     return tool_results
 
 

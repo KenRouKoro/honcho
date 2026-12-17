@@ -5,7 +5,7 @@ from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, patch
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src import models
@@ -292,3 +292,95 @@ async def test_cancelled_task_is_not_logged_as_an_error(
     await asyncio.sleep(0)
     assert not manager.active_tasks
     assert not [record for record in caplog.records if record.levelname == "ERROR"]
+
+
+@pytest.mark.asyncio
+async def test_dream_burst_leaves_capacity_for_live_work(
+    db_session: AsyncSession,
+    sample_session_with_peers: tuple[models.Session, list[models.Peer]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Reproduce a compensation scan, then submit chat while a dream is blocked."""
+    session, _ = sample_session_with_peers
+    monkeypatch.setattr(settings.DERIVER, "WORKERS", 2)
+    monkeypatch.setattr(settings.DERIVER, "FLUSH_ENABLED", True)
+    monkeypatch.setattr(settings.METRICS, "ENABLED", True)
+    manager = QueueManager()
+    workspace = session.workspace_name
+    summary = f"summary:{workspace}:{session.name}:None:None"
+    live = f"representation:{workspace}:{session.name}:author"
+    oldest = datetime.now(UTC) - timedelta(minutes=10)
+
+    def unit(key: str, age: datetime) -> models.QueueItem:
+        return models.QueueItem(
+            workspace_name=workspace,
+            work_unit_key=key,
+            task_type=key.split(":")[0],
+            payload={},
+            created_at=age,
+        )
+
+    dreams = [f"dream:omni:{workspace}:observer:user{i}" for i in range(12)]
+    db_session.add_all([unit(key, oldest) for key in dreams])
+    db_session.add(unit("reconciler:sync_vectors", oldest))
+    db_session.add(unit(summary, datetime.now(UTC)))
+    await db_session.commit()
+    with patch(
+        "src.deriver.queue_manager.prometheus_metrics.record_queue_wait"
+    ) as metric:
+        first = await manager.get_and_claim_work_units()
+    assert set(first) == {dreams[0], summary}
+    assert {c.kwargs["task_type"] for c in metric.call_args_list} == {
+        "summary",
+        "dream",
+    }
+    assert max(c.kwargs["seconds"] for c in metric.call_args_list) >= 600
+    for key in first:
+        manager.track_worker_work_unit(key, key, first[key])
+    gate = asyncio.Event()
+    started = asyncio.Event()
+
+    async def process(item: models.QueueItem) -> None:
+        if item.task_type == "dream":
+            started.set()
+            await gate.wait()
+        else:
+            await started.wait()
+
+    with (
+        patch("src.deriver.queue_manager.process_item", side_effect=process),
+        patch(
+            "src.deriver.queue_manager.publish_webhook_event", new_callable=AsyncMock
+        ),
+    ):
+        dream = asyncio.create_task(manager.process_work_unit(dreams[0], dreams[0]))
+        try:
+            await asyncio.wait_for(
+                manager.process_work_unit(summary, summary), timeout=5
+            )
+            assert not dream.done()
+            # A dream that outlives the stale timeout is still owned locally.
+            await db_session.execute(
+                update(models.ActiveQueueSession)
+                .where(models.ActiveQueueSession.id == first[dreams[0]])
+                .values(last_updated=oldest)
+            )
+            await db_session.commit()
+            await manager.cleanup_stale_work_units()
+            assert (
+                await db_session.get(models.ActiveQueueSession, first[dreams[0]])
+                is not None
+            )
+            assert await manager.get_and_claim_work_units() == {}
+            db_session.add(unit(live, datetime.now(UTC)))
+            await db_session.commit()
+            fresh = await manager.get_and_claim_work_units()
+            assert list(fresh) == [live]
+            manager.track_worker_work_unit(live, live, fresh[live])
+        finally:
+            gate.set()
+            await asyncio.wait_for(dream, timeout=5)
+
+        # The next older maintenance job can now run alongside the live job.
+        more = await manager.get_and_claim_work_units()
+        assert len(more) == 1 and next(iter(more)).startswith("dream:")

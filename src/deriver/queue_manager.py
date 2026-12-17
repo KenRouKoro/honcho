@@ -73,6 +73,10 @@ load_dotenv(override=True)
 MAX_RETRYABLE_ATTEMPTS = 3
 RETRY_BACKOFF_SECONDS = 1.0
 
+# One background slot per QueueManager. Both kinds can hold a worker for
+# minutes. All other work can use every slot when there is no maintenance.
+_MAINTENANCE_KINDS = ("dream", "reconciler")
+
 
 class WorkerOwnership(NamedTuple):
     """Represents the instance of a work unit that a worker is processing."""
@@ -249,7 +253,9 @@ class QueueManager:
         （见 ``src/deriver/runner.py``）：此时 uvicorn 拥有 SIGTERM/SIGINT，
         本类再注册会与之互抢，导致关不干净。
         """
-        logger.debug(f"Initializing QueueManager with {self.workers} workers")
+        logger.info(
+            "QueueManager started: workers=%d maintenance_limit=1", self.workers
+        )
 
         # Set up signal handlers (add_signal_handler is Unix-only)
         if install_signal_handlers:
@@ -373,11 +379,15 @@ class QueueManager:
                 minutes=settings.DERIVER.STALE_SESSION_TIMEOUT_MINUTES
             )
 
+            # With a free slot, polling continues while a long dream runs.
+            # A local worker may still be busy inside a single model call.
+            owned = [claim.aqs_id for claim in self.worker_ownership.values()]
             stale_ids = (
                 (
                     await db.execute(
                         select(models.ActiveQueueSession.id)
                         .where(models.ActiveQueueSession.last_updated < cutoff)
+                        .where(models.ActiveQueueSession.id.not_in(owned))
                         .order_by(models.ActiveQueueSession.last_updated)
                         .with_for_update(skip_locked=True)
                     )
@@ -440,23 +450,34 @@ class QueueManager:
                 .subquery()
             )
 
+            key = work_units_subq.c.work_unit_key
+            age = work_units_subq.c.oldest_created_at
+            maintenance = func.split_part(key, ":", 1).in_(_MAINTENANCE_KINDS)
+            busy = any(
+                owner.work_unit_key.partition(":")[0] in _MAINTENANCE_KINDS
+                for owner in self.worker_ownership.values()
+            )
+            # Rank before LIMIT so a long line of dreams cannot hide a new
+            # message. Retain FIFO across eligible lanes so even a busy chat
+            # eventually gives maintenance a turn.
             query = (
                 select(
-                    work_units_subq.c.work_unit_key,
+                    key,
                     token_stats_subq.c.total_tokens,
-                    token_stats_subq.c.oldest_created_at,
+                    age,
+                    maintenance.label("maintenance"),
+                    func.row_number()
+                    .over(partition_by=maintenance, order_by=(age, key))
+                    .label("lane_rank"),
                 )
                 .outerjoin(
                     token_stats_subq,
-                    work_units_subq.c.work_unit_key == token_stats_subq.c.work_unit_key,
+                    token_stats_subq.c.work_unit_key == key,
                 )
-                .where(unclaimed_work_unit_clause(work_units_subq.c.work_unit_key))
-                .order_by(
-                    work_units_subq.c.oldest_created_at.asc(),
-                    work_units_subq.c.work_unit_key.asc(),
-                )
-                .limit(limit)
+                .where(unclaimed_work_unit_clause(key))
             )
+            if busy:
+                query = query.where(~maintenance)
 
             # Apply batch threshold filter (skip if FLUSH_ENABLED is True)
             threshold_clause = representation_batch_threshold_clause(
@@ -467,7 +488,17 @@ class QueueManager:
             if threshold_clause is not None:
                 query = query.where(threshold_clause)
 
-            result = await db.execute(query)
+            ranked = query.subquery()
+            result = await db.execute(
+                select(
+                    ranked.c.work_unit_key,
+                    ranked.c.total_tokens,
+                    ranked.c.oldest_created_at,
+                )
+                .where(~ranked.c.maintenance | (ranked.c.lane_rank == 1))
+                .order_by(ranked.c.oldest_created_at, ranked.c.work_unit_key)
+                .limit(limit)
+            )
             available_rows = result.all()
             available_units: list[str] = []
             for work_unit_key, total_tokens, oldest_created_at in available_rows:
@@ -492,6 +523,21 @@ class QueueManager:
             claimed_mapping = await self.claim_work_units(db, available_units)
             await db.commit()
 
+            now = datetime.now(UTC)
+            for unit_key, _, oldest in available_rows:
+                if unit_key not in claimed_mapping:
+                    continue
+                try:
+                    kind = parse_work_unit_key(unit_key).task_type
+                except ValueError:
+                    kind = "invalid"
+                wait = max(0.0, (now - oldest).total_seconds())
+                if kind != "reconciler":
+                    logger.info(
+                        "Queue claim task_type=%s wait_seconds=%.3f", kind, wait
+                    )
+                if settings.METRICS.ENABLED:
+                    prometheus_metrics.record_queue_wait(task_type=kind, seconds=wait)
             return claimed_mapping
 
     async def claim_work_units(
@@ -618,7 +664,16 @@ class QueueManager:
                                 self.add_task(task)
                     else:
                         self.queue_empty_flag.set()
-                        await asyncio.sleep(self._advance_poll_interval())
+                        # A long dream should not put the spare slot into the
+                        # 30s idle backoff while new messages are arriving.
+                        if self.worker_ownership:
+                            await asyncio.sleep(
+                                self._jitter(
+                                    settings.DERIVER.POLLING_SLEEP_INTERVAL_SECONDS
+                                )
+                            )
+                        else:
+                            await asyncio.sleep(self._advance_poll_interval())
                 except Exception as e:
                     logger.exception("Error in polling loop")
                     if settings.SENTRY.ENABLED:

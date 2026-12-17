@@ -30,11 +30,12 @@ from datetime import datetime
 from inspect import cleandoc as c
 
 from nanoid import generate as generate_nanoid
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from src import crud, models, schemas
+from src import crud, schemas
 from src.config import settings
+from src.crud.peer_card import profile_observations
 from src.dependencies import tracked_db
 from src.exceptions import ResourceNotFoundException
 from src.llm import honcho_llm_call
@@ -188,44 +189,17 @@ async def _fetch_peer_explicit_observations(
     workspace_name: str,
     observed: str,
     limit: int,
-) -> tuple[list[tuple[str, datetime]], bool]:
-    """按 ``(workspace_name, observed)`` 跨 observer 聚合 explicit 观察并按内容去重。
-
-    ``Peer.internal_metadata["profile"]`` 是全局 per user 粒度；若只读单群的
-    ``(observer, observed)`` collection，某个群的 dream 会用单群观察覆盖全局画像。
-    此处聚合该 ``observed`` 在当前 workspace 下全部有效 explicit 观察（按内容去重），
-    用 ``limit + 1`` 判断是否真实截断，最后按时间正序返回。
-    """
+) -> tuple[list[tuple[str, datetime]], int]:
+    """按内容去重后取最近一页，返回时间正序的输入和截断前的去重总数。"""
+    source = profile_observations(workspace_name, observed)
     stmt = (
-        select(models.Document.content, models.Document.created_at)
-        .where(
-            models.Document.workspace_name == workspace_name,
-            models.Document.observed == observed,
-            models.Document.level == "explicit",
-            models.Document.deleted_at.is_(None),
-        )
-        .order_by(models.Document.created_at.desc(), models.Document.id.desc())
-        .limit((limit + 1) * 3)
+        select(source.c.content, source.c.created_at, func.count().over())
+        .order_by(source.c.created_at.desc(), source.c.content.desc())
+        .limit(limit)
     )
     rows = (await db.execute(stmt)).all()
-
-    seen: set[str] = set()
-    deduped: list[tuple[str, datetime]] = []
-    for content, created_at in rows:
-        key = content.strip()
-        if not key or key in seen:
-            continue
-        seen.add(key)
-        deduped.append((content, created_at))
-        if len(deduped) > limit:
-            break
-
-    truncated = len(deduped) > limit
-    if truncated:
-        deduped = deduped[:limit]
-
-    deduped.reverse()
-    return deduped, truncated
+    total = int(rows[0][2]) if rows else 0
+    return [(text, created_at) for text, created_at, _ in reversed(rows)], total
 
 
 async def compress_profile(
@@ -276,9 +250,10 @@ async def compress_profile(
     previous: schemas.PeerProfile | None = None
     # 第一个 DB 窗口：只读，取完全部需要的原料就关掉——外部调用期间绝不持有会话。
     async with tracked_db("profile.fetch_observations") as db:
-        observations, truncated = await _fetch_peer_explicit_observations(
+        observations, observation_count = await _fetch_peer_explicit_observations(
             db, workspace_name, observed, limit
         )
+        truncated = observation_count > limit
         if truncated:
             # 整体替换语义 + 截断 = 更早的原料会永久消失，所以把上一版画像带上一起压。
             try:
@@ -363,16 +338,11 @@ async def compress_profile(
             accumulate_metric(task_name, "profile_compress_empty", 1, "count")
         return None
 
-    # documents 是时间正序（get_all_explicit 已保证）。
-    window_oldest = format_datetime_utc(observations[0][1])[:10]
+    oldest = format_datetime_utc(observations[0][1])[:10]
     window_newest = format_datetime_utc(observations[-1][1])[:10]
     if truncated and previous is not None:
-        # 上一版覆盖了更早的一段，所以覆盖范围与条数都要往前累加。
-        oldest = previous.oldest or window_oldest
-        observation_count = previous.observation_count + len(observations)
-    else:
-        oldest = window_oldest
-        observation_count = len(observations)
+        # 保留上一版的时间范围。前后两轮的输入可能重叠，条数以本次去重全集为准。
+        oldest = previous.oldest or oldest
 
     profile = schemas.PeerProfile(
         text=text,

@@ -49,6 +49,11 @@ class DreamRunEvent(BaseEvent):
         ..., description="Whether induction specialist succeeded"
     )
 
+    partial_success: bool = Field(
+        default=False,
+        description="Some specialists completed but another failed or a tool call was rejected in whole or part.",
+    )
+
     # Surprisal sampling (optional phase)
     surprisal_enabled: bool = Field(
         default=False, description="Whether surprisal sampling was enabled"
@@ -213,6 +218,18 @@ class DreamSpecialistEvent(BaseEvent):
     refused_search_count: int = Field(
         default=0,
         description="Search calls refused because they came during the write window.",
+    )
+
+    tool_error_count: int = Field(
+        default=0, description="Failed tool calls, including corrected attempts."
+    )
+    notes_error_count: int = Field(default=0, description="Failed update_notes calls.")
+    partial_tool_calls: int = Field(
+        default=0, description="Calls applying only part of the requested batch."
+    )
+    partial_success: bool = Field(
+        default=False,
+        description="Loop completed with at least one failed or partially applied tool call. Later attempts may have succeeded.",
     )
 
     # Working notes (dream.specialist only)

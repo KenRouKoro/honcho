@@ -90,7 +90,9 @@ model = "text-embedding-3-small"
 ENABLED = true
 # Receipts expire independently of the work they track.
 RECEIPT_RETENTION_SECONDS = 518400
-WORKERS = 1
+# Dream and reconciliation share at most one slot per process.
+# Keep at least two workers for concurrent message processing.
+WORKERS = 2
 POLLING_SLEEP_INTERVAL_SECONDS = 1.0
 # Adaptive polling: when idle/erroring, the sleep interval grows from
 # POLLING_SLEEP_INTERVAL_SECONDS toward POLLING_SLEEP_MAX_INTERVAL_SECONDS by
@@ -238,6 +240,13 @@ INDUCTION_MAX_TOOL_ITERATIONS = 10
 DOCUMENT_THRESHOLD = 50
 IDLE_TIMEOUT_MINUTES = 60
 MIN_HOURS_BETWEEN_DREAMS = 8
+# Set both hours to enable an off-peak window, in the selected local time.
+# ALLOWED_WINDOW_START_HOUR = 2
+# ALLOWED_WINDOW_END_HOUR = 7
+# WINDOW_TIMEZONE = "UTC"
+# Deferred timers and recovery scans share one offset per key and window.
+WINDOW_JITTER_MINUTES = 180
+DUE_POLL_INTERVAL_SECONDS = 300
 ENABLED_TYPES = ["omni"]
 MAX_TOOL_ITERATIONS = 20
 HISTORY_TOKEN_LIMIT = 16384

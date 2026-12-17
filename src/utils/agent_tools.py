@@ -2041,7 +2041,12 @@ async def _handle_create_observations_impl(
 
     return ToolResult(
         content=response,
-        metadata={"created_count": result.created_count, "levels": levels},
+        metadata={
+            "created_count": result.created_count,
+            "levels": levels,
+            **({"rejected_count": len(all_failures)} if all_failures else {}),
+            **({"is_error": True} if all_failures and not result.created_count else {}),
+        },
     )
 
 
@@ -3281,6 +3286,21 @@ async def create_tool_executor(
                     metadata = handler_result.metadata
                 else:
                     result_str = handler_result
+                # Some handlers return model-correctable failures as text.
+                # A quoted error *inside* a successful search is still data.
+                is_error = bool(
+                    metadata.get("is_error")
+                ) or result_str.lstrip().startswith("ERROR:")
+                if tool_name in {"edit_peer_card", "update_peer_card"}:
+                    is_error |= result_str.startswith(
+                        (
+                            "Not applied:",
+                            "Rejected all ",
+                            "Nothing to edit:",
+                            "Peer card content was empty",
+                            "Peer card creation is disabled",
+                        )
+                    )
                 # Log shape, not contents — `result_str` can carry retrieved
                 # observations, message snippets, peer-card text, etc. The
                 # AgentToolCallCompletedEvent telemetry captures the
@@ -3294,7 +3314,7 @@ async def create_tool_executor(
             else:
                 result_str = f"Unknown tool: {tool_name}"
                 is_error = True
-                logger.warning(result_str)
+                metadata = {"error_code": "unknown_tool"}
 
         except asyncio.CancelledError:
             # Cancellation (client disconnect, server shutdown) — populate
@@ -3304,25 +3324,26 @@ async def create_tool_executor(
             # clauses below do not catch it.
             result_str = f"Tool {tool_name} cancelled"
             is_error = True
+            metadata = {"error_code": "cancelled"}
             raise
         except ValueError as e:
             # Recoverable errors (bad input, validation failures) - return to LLM
             result_str = f"Tool {tool_name} failed with invalid input: {e}"
             is_error = True
-            logger.warning(result_str)
+            metadata = {"error_code": "invalid_input"}
         except KeyError as e:
             # Missing required parameters - return to LLM
             result_str = f"Tool {tool_name} missing required parameter: {e}"
             is_error = True
-            logger.warning(result_str)
+            metadata = {"error_code": "missing_parameter"}
         except Exception as e:
-            # Unexpected errors - log with full traceback but still return to LLM
+            # Keep raw exceptions out of the log. They can contain message text.
             # We don't re-raise because the LLM should be able to continue with other tools
             result_str = (
                 f"Tool {tool_name} failed unexpectedly: {type(e).__name__}: {e}"
             )
             is_error = True
-            logger.error(result_str, exc_info=True)
+            metadata = {"error_code": "exception"}
             # No explicit rollback needed — each handler uses tracked_db() which
             # handles rollback in its finally block
         finally:
@@ -3333,6 +3354,15 @@ async def create_tool_executor(
             # Publish ToolResult.metadata for tool_loop to stash on all_tool_calls.
             # Reset to {} (rather than leaving stale metadata) so a non-ToolResult
             # handler doesn't appear to have leaked metadata from a prior call.
+            if is_error:
+                metadata = {"error_code": "rejected", **metadata, "is_error": True}
+                logger.warning(
+                    "[tool error] tool=%s reason=%s",
+                    tool_name
+                    if metadata["error_code"] != "unknown_tool"
+                    else "unknown",
+                    metadata["error_code"],
+                )
             set_last_tool_metadata(metadata)
 
             _emit_agent_tool_call_completed(
@@ -3425,6 +3455,7 @@ def _emit_agent_tool_call_completed(
                 tool_name=tool_name,
                 duration_ms=duration_ms,
                 is_error=is_error,
+                error_code=metadata.get("error_code"),
                 result_chars=len(result_str),
                 result_chars_before_truncation=metadata.get(
                     "result_chars_before_truncation"

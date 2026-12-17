@@ -313,7 +313,13 @@ class AgentToolCallCompletedEvent(BaseEvent):
     # What ran
     tool_name: str = Field(..., description="Tool name as invoked")
     duration_ms: float = Field(..., description="Wall-clock duration of the handler")
-    is_error: bool = Field(default=False, description="True if the handler raised")
+    is_error: bool = Field(
+        default=False, description="True on an exception or rejected tool call"
+    )
+    error_code: str | None = Field(
+        default=None,
+        description="Failure category without call arguments or result text.",
+    )
 
     # Result shape
     result_chars: int = Field(

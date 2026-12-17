@@ -55,8 +55,10 @@ Functional summary of the changes:
   §18/§19), "today is …" and fixed-facts sections, compact timestamp rendering
   with cross-session provenance.
 - **Dreamer** — per-session dream windows, off-peak (谷时) scheduling with
-  jitter, injection of "now" into dreamer prompts, profile refresh tests.
-- **Deriver** — runner/consumer split, contradiction write path, prompt updates.
+  stable jitter for recovery scans, specialist note ownership, tool failure
+  reporting, cursor-aware scheduling and distinct profile counts.
+- **Deriver** — runner/consumer split, contradiction write path, prompt updates,
+  queue wait metrics and reserved capacity for message processing.
 - **Knowledge Entries API (new)** — workspace-scoped explicit knowledge storage
   with a pgvector HNSW index, idempotent create, semantic query, and route-level
   tests (`POST/GET/PATCH/DELETE /v3/workspaces/{workspace_id}/knowledge`).
@@ -125,7 +127,7 @@ licenses continue to apply to them only:
 | `src/dreamer/dream_due.py` | modified | 2026-12-18 |
 | `src/dreamer/dream_scheduler.py` | modified | 2026-12-18 |
 | `src/dreamer/orchestrator.py` | modified | 2026-12-18 |
-| `src/dreamer/profile.py` | new | 2026-10-09 |
+| `src/dreamer/profile.py` | new | 2026-12-18 |
 | `src/dreamer/session_profile.py` | new | 2026-10-10 |
 | `src/dreamer/specialists.py` | modified | 2026-12-18 |
 | `src/dreamer/working_memory.py` | new | 2026-12-18 |
@@ -199,7 +201,7 @@ licenses continue to apply to them only:
 | `tests/dreamer/test_dreamer_integration.py` | modified | 2026-12-18 |
 | `tests/dreamer/test_model_config_usage.py` | modified | 2026-12-18 |
 | `tests/dreamer/test_notes.py` | new | 2026-12-18 |
-| `tests/dreamer/test_profile_compression.py` | new | 2026-10-09 |
+| `tests/dreamer/test_profile_compression.py` | new | 2026-12-18 |
 | `tests/dreamer/test_session_profile.py` | new | 2026-10-10 |
 | `tests/dreamer/test_specialist_brief.py` | new | 2026-12-18 |
 | `tests/dreamer/test_specialist_iteration_limits.py` | new | 2026-12-18 |

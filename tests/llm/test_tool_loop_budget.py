@@ -218,3 +218,32 @@ async def test_final_call_tools_cannot_stream() -> None:
         await _run(
             _ScriptedModel([]), stream_final=True, final_call_tools=[_WRITE_TOOL]
         )
+
+
+@pytest.mark.asyncio
+async def test_error_results_and_raised_exceptions_are_counted_once() -> None:
+    from unittest.mock import AsyncMock
+
+    from src.utils.agent_tools import create_tool_executor
+
+    handler = AsyncMock(
+        side_effect=["ERROR: invalid arguments", "Results include ERROR: quoted text"]
+    )
+    executor = await create_tool_executor(
+        "w", "a", "b", handler_resolver=lambda _: handler
+    )
+    calls: list[dict[str, Any]] = []
+    tool = {"name": "search_memory", "input": {}}
+    with patch("src.utils.agent_tools._emit_agent_tool_call_completed") as completed:
+        results = await tool_loop._execute_tool_calls([tool, tool], executor, calls)
+    assert [c.kwargs["is_error"] for c in completed.call_args_list] == [True, False]
+    assert results[0]["is_error"] and "is_error" not in results[1]
+    assert (
+        calls[0]["tool_result_metadata"]["is_error"]
+        and not calls[1]["tool_result_metadata"]
+    )
+    raised = await tool_loop._execute_tool_calls(
+        [tool], AsyncMock(side_effect=ValueError("bad")), calls
+    )
+    assert raised[0]["is_error"] and len(calls) == 3
+    assert calls[-1]["tool_result_metadata"]["is_error"]

@@ -1,5 +1,6 @@
 import asyncio
 import contextlib
+import hashlib
 import random
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -202,16 +203,12 @@ def jitter_within_window(
     end_hour: int,
     tz: ZoneInfo,
     jitter_minutes: int,
+    work_unit_key: str | None = None,
 ) -> datetime:
     """Spread a deferred wake across the window's remaining span.
 
-    `clamp_wake_to_window` maps every due dream onto the *same* instant — the window
-    start — so without this the whole workspace's collections would fire together.
-    That is not hypothetical: of 569 dreams in the reference deployment, **133 landed
-    in the 02:00 hour** (doc/memory_layer_decision.md §24.2).
-
-    The offset is drawn uniformly from ``[0, jitter_minutes)`` and then trimmed so the
-    wake still lands inside the window (at least a minute of headroom is kept).
+    A work-unit key makes the offset stable across restarts and recovery scans.
+    Leave enough room for the next scan before the end of the window.
     ``jitter_minutes=0`` disables it and returns ``wake`` unchanged.
     """
     if jitter_minutes <= 0:
@@ -223,11 +220,41 @@ def jitter_within_window(
         # The window wraps midnight (e.g. 22 -> 6), or we are already past today's end.
         window_end += timedelta(days=1)
 
-    headroom_minutes = (window_end - local).total_seconds() / 60.0
-    span = min(float(jitter_minutes), max(0.0, headroom_minutes - 1.0))
+    start = wake.astimezone(UTC)
+    headroom_minutes = (window_end.astimezone(UTC) - start).total_seconds() / 60.0
+    # Leave the compensating scan at least one polling interval to see the
+    # collection, even with a short session window or a daylight saving change.
+    reserve = max(1.0, settings.DREAM.DUE_POLL_INTERVAL_SECONDS / 60.0)
+    span = min(float(jitter_minutes), max(0.0, headroom_minutes - reserve))
     if span <= 0:
         return wake
-    return wake + timedelta(minutes=random.uniform(0.0, span))
+    if work_unit_key is None:
+        offset = random.uniform(0.0, span)
+    else:
+        # Stable across restarts, replicas and repeated scans of this window.
+        seed = f"{start.isoformat()}:{work_unit_key}".encode()
+        digest = hashlib.blake2s(seed, digest_size=8).digest()
+        offset = span * int.from_bytes(digest, "big") / 2**64
+    return (start + timedelta(minutes=offset)).astimezone(wake.tzinfo)
+
+
+def window_release_time(
+    window: DreamWindow, at: datetime, work_unit_key: str
+) -> datetime:
+    """Release time for the window containing an already in-window instant."""
+    local = at.astimezone(window.tz)
+    opening = local.replace(
+        hour=window.start_hour, minute=0, second=0, microsecond=0, fold=0
+    )
+    if opening > local:
+        opening -= timedelta(days=1)
+    return jitter_within_window(
+        opening.astimezone(UTC),
+        end_hour=window.end_hour,
+        tz=window.tz,
+        jitter_minutes=settings.DREAM.WINDOW_JITTER_MINUTES,
+        work_unit_key=work_unit_key,
+    )
 
 
 class DreamScheduler:
@@ -291,12 +318,7 @@ class DreamScheduler:
             if clamped > wake:
                 # Without the jitter every deferred dream in the workspace wakes at the
                 # same instant (the window start). See `jitter_within_window`.
-                jittered = jitter_within_window(
-                    clamped,
-                    end_hour=window.end_hour,
-                    tz=tz,
-                    jitter_minutes=settings.DREAM.WINDOW_JITTER_MINUTES,
-                )
+                jittered = window_release_time(window, clamped, work_unit_key)
                 logger.info(
                     "Deferring dream for %s into allowed window (%s): %s -> %s",
                     work_unit_key,
