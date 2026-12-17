@@ -108,10 +108,19 @@ def _detach_queue_batch_objects(
         seen.add(obj_id)
 
 
+def _payload_observers(payload: dict[str, Any]) -> frozenset[str]:
+    """Extract normalized observer set from a representation queue item payload."""
+    observers = payload.get("observers")
+    if observers is not None:
+        return frozenset(observers)
+    legacy_observer = payload.get("observer")
+    return frozenset([legacy_observer]) if legacy_observer else frozenset()
+
+
 def _resolve_batch_configuration(
     items_to_process: list[QueueItem],
 ) -> tuple[list[QueueItem], ResolvedConfiguration | None]:
-    """Keep only the initial homogeneous configuration prefix for a batch."""
+    """Keep only the initial homogeneous configuration and observers prefix for a batch."""
     if not items_to_process:
         return [], None
 
@@ -119,6 +128,7 @@ def _resolve_batch_configuration(
     resolved_config = (
         None if raw_config is None else ResolvedConfiguration.model_validate(raw_config)
     )
+    first_observers = _payload_observers(items_to_process[0].payload)
 
     valid_items: list[QueueItem] = []
     for item in items_to_process:
@@ -129,6 +139,8 @@ def _resolve_batch_configuration(
             else ResolvedConfiguration.model_validate(item_raw_config)
         )
         if item_config != resolved_config:
+            break
+        if _payload_observers(item.payload) != first_observers:
             break
         valid_items.append(item)
 

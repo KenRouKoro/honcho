@@ -21,8 +21,10 @@ from __future__ import annotations
 
 import logging
 import time
-from datetime import datetime
+from datetime import UTC, datetime
 from inspect import cleandoc as c
+from typing import Any
+from zoneinfo import ZoneInfo
 
 from nanoid import generate as generate_nanoid
 from sqlalchemy import func, select
@@ -36,9 +38,32 @@ from src.llm import honcho_llm_call
 from src.llm.types import LLMTelemetryContext
 from src.telemetry.events.llm import CallPurpose
 from src.telemetry.logging import accumulate_metric
-from src.utils.formatting import format_datetime_utc, utc_now_iso
+from src.utils.formatting import utc_now_iso
 
 logger = logging.getLogger(__name__)
+
+# Cold-start message threshold for generating the first session profile when no
+# previous profile exists yet (no longer waiting for seq % MIN_MESSAGES_BETWEEN == 0).
+SESSION_PROFILE_COLD_START_MIN_MESSAGES = 30
+
+
+def _format_local_date(dt: datetime) -> str:
+    """Format a datetime as ``YYYY-MM-DD`` in ``settings.REPRESENTATION.TIMEZONE``."""
+    aware = dt if dt.tzinfo is not None else dt.replace(tzinfo=UTC)
+    try:
+        local = aware.astimezone(ZoneInfo(settings.REPRESENTATION.TIMEZONE))
+    except Exception:
+        local = aware.astimezone(UTC)
+    return local.strftime("%Y-%m-%d")
+
+
+def _ignored_observed_clauses() -> list[Any]:
+    """SQL clauses excluding ``observed`` peers matching ignored prefixes."""
+    return [
+        ~models.Document.observed.startswith(prefix)
+        for prefix in settings.DERIVER.IGNORED_OBSERVED_PREFIXES
+        if prefix
+    ]
 
 
 # 描述正文的固定分节。
@@ -90,9 +115,9 @@ def session_profile_prompt(
     if previous_profile_text:
         carry_section = c("""
         **本次给了你上一版描述。** 说明原料比护栏多，你手上的观察只是最近的一段，
-        更早的信息只存在于上一版描述里。请把两者**合并**：上一版里仍然成立、
-        仍然重要的内容必须保留，不要因为这次没看到原始观察就丢掉它。
-        上一版里已被新观察推翻或更新的内容，按新的写。
+        更早的信息只存在于上一版描述里。请把两者**合并并精炼压缩**：上一版里
+        **长期仍然成立的核心主线与群文化**保留，已被新观察推翻或过时的按新的改写，
+        **一次性闲聊、单次价格/吐槽与琐碎流水果断删减**，绝不逐轮只增不减地堆砌成流水账。
 
         <previous_profile>
         {previous_profile}
@@ -120,7 +145,8 @@ def session_profile_prompt(
 
     写作要求：
 
-    1. **只写观察支持得住的内容。** 不要推测、不要补全、不要写观察里没有的细节。
+    1. **只写观察支持得住的内容，区分现实事实与玩梗/反话。** 不要推测、不要补全、
+       不要写观察里没有的细节；群内明显的戏言、反话或玩梗绝不当真写成现实事实。
        尤其**不要**从"这些人聊游戏"推断"这是个游戏群"——除非对话本身说得出来。
     2. **区分"声明"与"实际"。** 如果观察到有人立过规矩、或者规矩被反复打破，
        写成「据说/规定 ……，但实际 ……」。这种不一致本身是最有价值的信息。
@@ -131,8 +157,10 @@ def session_profile_prompt(
        统计里标了「名册同步于 ……」的，按它的新鲜度说话：标了 ⚠️ 过时的，
        要写成"据较早的名册"而不是现状。
     5. 用「今天」判断时效。已经过去的临时事件（某次活动、某场考试）不要写成现状。
-    6. **每条观察都要有归宿。** 哪一节都不太契合但长期有价值的，写进最接近的一节，
-       不要因为"分节不合适"就把内容丢掉。
+    6. **精炼提纯，果断舍弃一次性琐碎内容。** 这是给助理快速进入语境的**紧凑场地简报**，
+       不是聊天流水账；只保留跨周反复出现的主线、稳定的群文化、核心常驻成员与真正常用的圈内黑话。
+       单次商品价格、单次吃喝/天气/熬夜吐槽、一次性玩梗或只出现一两次的话题**直接删掉**，
+       不要为了“面面俱到”把每条观察都塞进来。
     7. **同名不等于同人，改名不等于换人。** 标注「曾用名：X」的人，较早的观察里
        可能就用 X 称呼他，那是同一个人；而统计里若提示"不止一个人用相同的群名片"，
        那几个**是不同的人**，不要合并成一个。
@@ -149,7 +177,7 @@ def session_profile_prompt(
     {observations_text}
     </observations>
 
-    硬上限：{max_tokens} token。宁可短而准，不要长而虚。
+    硬上限：{max_tokens} token（正文请控制在 1500–2500 字以内）。宁可短而准，绝不要长而散。
     """)
 
     return template.format(
@@ -164,10 +192,10 @@ def session_profile_prompt(
 
 
 def _format_observations(observations: list[tuple[str, datetime]]) -> str:
-    """``[YYYY-MM-DD] 内容`` 的时间正序列表。日期用 UTC，与其余元信息一致。"""
+    """``[YYYY-MM-DD] 内容`` 的时间正序列表，日期按 ``REPRESENTATION.TIMEZONE`` 对齐。"""
     lines: list[str] = []
     for content, created_at in observations:
-        day = format_datetime_utc(created_at)[:10]
+        day = _format_local_date(created_at)
         lines.append(f"[{day}] {content}")
     return "\n".join(lines)
 
@@ -179,14 +207,13 @@ async def _fetch_session_observations(
     limit: int,
     *,
     stratified: bool = False,
-) -> list[tuple[str, datetime]]:
-    """取该 session 的 explicit 观察（时间正序）。
+) -> tuple[list[tuple[str, datetime]], bool]:
+    """取该 session 的 explicit 观察（时间正序）以及是否真实截断。
 
     刻意**不**按 observer 过滤：同一条消息会被 deriver 写进每个 observer 的 collection
     （§16.4），所以没有任何单一 observer 是"权威"的。改为按内容去重，
     这样无论这个 session 有哪些 collection 都能拿到一份干净的原料。
-
-    多取 ``limit`` 条是为了给去重留余量（重复率最高约 2×）。
+    同时排除 ``IGNORED_OBSERVED_PREFIXES``（如 ``self_``）开头的 bot 自观测文档。
 
     ``stratified``（§28.6）：**第一次**压缩时没有上一版可续，如果仍然只取最近一段，
     一个有 4 万条消息的群会得到一份只覆盖最近两天的"场地描述"。所以首次改为
@@ -203,9 +230,10 @@ async def _fetch_session_observations(
             models.Document.session_name == session_name,
             models.Document.level == "explicit",
             models.Document.deleted_at.is_(None),
+            *_ignored_observed_clauses(),
         )
         .order_by(models.Document.created_at.desc(), models.Document.id.desc())
-        .limit(limit * 2)
+        .limit((limit + 1) * 2)
     )
     rows = (await db.execute(stmt)).all()
 
@@ -217,11 +245,15 @@ async def _fetch_session_observations(
             continue
         seen.add(key)
         deduped.append((content, created_at))
-        if len(deduped) >= limit:
+        if len(deduped) > limit:
             break
 
+    truncated = len(deduped) > limit
+    if truncated:
+        deduped = deduped[:limit]
+
     deduped.reverse()  # 时间正序送进提示词
-    return deduped
+    return deduped, truncated
 
 
 async def _fetch_stratified(
@@ -229,8 +261,8 @@ async def _fetch_stratified(
     workspace_name: str,
     session_name: str,
     limit: int,
-) -> list[tuple[str, datetime]]:
-    """等距抽样：整段历史里均匀取约 ``limit`` 条。
+) -> tuple[list[tuple[str, datetime]], bool]:
+    """等距抽样：整段历史里均匀取约 ``limit`` 条，返回 ``(observations, truncated)``。
 
     用窗口函数在 SQL 里算 ``row_number`` 与总数，只把抽中的行取回来——**不把整个
     历史拉进内存**。抽样按物理行做（含跨 observer 的重复），再把重复留给后面的按内容
@@ -239,7 +271,7 @@ async def _fetch_stratified(
     ``rn = 1``（最早）与 ``rn = total``（最新）都会被选中，所以描述同时有最老的锚点和
     最新的锚点；中间是均匀的。
     """
-    want = max(1, limit * 2)
+    want = max(1, (limit + 1) * 2)
     numbered = (
         select(
             models.Document.content.label("content"),
@@ -254,6 +286,7 @@ async def _fetch_stratified(
             models.Document.session_name == session_name,
             models.Document.level == "explicit",
             models.Document.deleted_at.is_(None),
+            *_ignored_observed_clauses(),
         )
         .subquery()
     )
@@ -286,15 +319,15 @@ async def _fetch_stratified(
         seen.add(key)
         deduped.append((content, created_at))
 
-    # 去重后可能仍多于 limit（重复率低于 2× 时）——再等距降采样一次，
-    # 保住"均匀覆盖"，而不是砍掉后半段。两端都显式保留。
-    if len(deduped) > limit:
+    # 去重后多于 limit 才算真实截断——再等距降采样一次，保住"均匀覆盖"，两端显式保留。
+    truncated = len(deduped) > limit
+    if truncated:
         total = len(deduped)
         if limit == 1:
             deduped = [deduped[total // 2]]
         else:
             deduped = [deduped[(i * (total - 1)) // (limit - 1)] for i in range(limit)]
-    return deduped
+    return deduped, truncated
 
 
 async def refresh_session_profile_if_needed(
@@ -328,15 +361,11 @@ async def refresh_session_profile_if_needed(
     if not cfg.ENABLED:
         return None
 
-    if message_seq_in_session % cfg.MIN_MESSAGES_BETWEEN != 0:
-        return None
-
     start = time.perf_counter()
     previous: schemas.SessionProfile | None = None
 
-    # 第一个 DB 窗口：只读。取完原料就关掉——外部调用期间绝不持有会话。
+    # 第一个 DB 窗口：只读。先查 previous 与 stats 判触发条件，满足再拉观察。
     async with tracked_db("session_profile.fetch") as db:
-        # 先看有没有上一版：它决定了原料该**怎么**取（§28.6）。
         try:
             previous = await crud.get_session_profile(
                 db, workspace_name, session_name=session_name
@@ -344,13 +373,6 @@ async def refresh_session_profile_if_needed(
         except ResourceNotFoundException:
             previous = None
 
-        observations = await _fetch_session_observations(
-            db,
-            workspace_name,
-            session_name,
-            cfg.MAX_INPUT_OBSERVATIONS,
-            stratified=previous is None,
-        )
         stats = await crud.get_session_stats(
             db, workspace_name, session_name=session_name
         )
@@ -361,7 +383,24 @@ async def refresh_session_profile_if_needed(
                 session_name,
             )
             return None
-        truncated = len(observations) >= cfg.MAX_INPUT_OBSERVATIONS
+
+        if previous is None:
+            if stats.message_count < SESSION_PROFILE_COLD_START_MIN_MESSAGES:
+                return None
+        else:
+            if (
+                stats.message_count - (previous.sample_messages or 0)
+                < cfg.MIN_MESSAGES_BETWEEN
+            ):
+                return None
+
+        observations, truncated = await _fetch_session_observations(
+            db,
+            workspace_name,
+            session_name,
+            cfg.MAX_INPUT_OBSERVATIONS,
+            stratified=previous is None,
+        )
 
     if not observations:
         logger.debug(
@@ -380,7 +419,7 @@ async def refresh_session_profile_if_needed(
         observation_count=len(observations),
         stats_text=crud.stats_block(stats),
         max_tokens=cfg.MAX_TOKENS,
-        today=utc_now_iso()[:10],
+        today=_format_local_date(datetime.now(UTC)),
         previous_profile_text=previous.text if previous else None,
         sampled=sampled,
     )
@@ -423,8 +462,8 @@ async def refresh_session_profile_if_needed(
             accumulate_metric(task_name, "session_profile_empty", 1, "count")
         return None
 
-    window_oldest = format_datetime_utc(observations[0][1])[:10]
-    window_newest = format_datetime_utc(observations[-1][1])[:10]
+    window_oldest = _format_local_date(observations[0][1])
+    window_newest = _format_local_date(observations[-1][1])
     if truncated and previous is not None:
         oldest = previous.oldest or window_oldest
         observation_count = previous.observation_count + len(observations)

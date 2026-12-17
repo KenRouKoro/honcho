@@ -2529,8 +2529,8 @@ async def _handle_extract_preferences(
     output_parts: list[str] = [
         f"**Potentially Relevant Messages ({len(messages)}):**",
         "\n".join(f"- {msg}" for msg in messages),
-        "\n**Action Required:** Review these messages and extract any preferences or standing instructions to add to the peer card using `update_peer_card`. "
-        + "Summarize as clear rules (e.g., 'INSTRUCTION: Always include cultural context') or preferences (e.g., 'PREFERENCE: Brief responses').",
+        "\n**Action Required:** Review these messages and extract any durable standing preferences or instructions to add to the peer card using `update_peer_card`. "
+        + "Summarize as clear rules (e.g., 'INSTRUCTION: Always include cultural context') or durable attributes (e.g., 'ATTRIBUTE: Prefers brief responses').",
     ]
 
     return "\n\n".join(output_parts)
@@ -2552,8 +2552,13 @@ def _format_message_snippets(
         lines: list[str] = []
         for msg in context:
             truncated = _truncate_message_content(msg.content)
+            raw_name = (msg.h_metadata or {}).get("user_name")
+            if isinstance(raw_name, str) and raw_name.strip():
+                speaker = f"{raw_name.strip()}({crud.short_peer_id(msg.peer_name)})"
+            else:
+                speaker = msg.peer_name
             lines.append(
-                format_new_turn_with_timestamp(truncated, msg.created_at, msg.peer_name)
+                format_new_turn_with_timestamp(truncated, msg.created_at, speaker)
             )
         sess = context[0].session_name if context else "unknown"
         snippet_texts.append(

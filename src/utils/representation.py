@@ -216,7 +216,7 @@ class PromptRepresentation(BaseModel):
     """
 
     explicit: list[ExplicitObservationBase] = Field(
-        description="Facts LITERALLY stated by the user - direct quotes or clear paraphrases only, no interpretation or inference. Example: ['The user is 25 years old', 'The user has a dog named Rover']",
+        description="Durable explicit facts directly stated by the target peer in the conversation's primary language (e.g. Simplified Chinese for Chinese chats), with no speculation or inference. Return an empty list [] when no message has long-term memory value.",
         default_factory=list,
     )
 

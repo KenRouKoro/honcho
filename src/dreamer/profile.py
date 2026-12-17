@@ -30,8 +30,10 @@ from datetime import datetime
 from inspect import cleandoc as c
 
 from nanoid import generate as generate_nanoid
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
 
-from src import crud, schemas
+from src import crud, models, schemas
 from src.config import settings
 from src.dependencies import tracked_db
 from src.exceptions import ResourceNotFoundException
@@ -62,7 +64,10 @@ PROFILE_SECTIONS: tuple[tuple[str, str], ...] = (
     # 兜底节。**必须有**：真实冒烟测试里"对香菜过敏"就是这样丢掉的——
     # 它长期成立、很该记住，却与上面任何一节都不契合，模型于是按"不要为填满而编"
     # 的规则直接丢弃了。固定分节的好处是稳定，代价就是必须给不契合的事实留出口。
-    ("固定事实", "长期成立的硬事实：过敏、忌口、身体状况、硬性作息约束、忌称等。"),
+    (
+        "固定事实",
+        "长期成立的现实硬事实：过敏、忌口、身体状况、硬性作息约束、忌称、明确的长期协作边界等（严禁写入 OC/角色扮演自设或一次性语音/RP 点单）。",
+    ),
     ("待跟进", "对方提过但尚未了结的事、答应过的事、以后可能需要主动关心的点。"),
 )
 
@@ -119,18 +124,26 @@ def profile_prompt(
     1. **只写观察支持得住的内容。** 不要推测、不要补全、不要写观察里没有的细节。
     2. **保住具体性。** 人名、地点、数字、时间、专有名词、关键的原话措辞都要留住。
        概括到只剩抽象标签的画像没有价值。
-    3. **合并重复与同类项**，但**不要丢掉少数派信息**——只出现一次的事实往往最有用。
+    3. **合并重复与同类项、严禁跨节重复罗列**，同时保住真正有长期价值的少数派事实；
+       琐碎的瞬时流水（如某天几点起床/吃了什么早餐、某晚几点到家、单次购物/外卖吐槽）**直接舍弃**。
     4. 随时间变化的（换了工作、兴趣变了、关系变了）要写出**变化的方向和先后**，
        不要取平均、不要写成"有时 A 有时 B"。
-    5. **用「今天」判断时效。** 已经过期的事（"下周考试"而那天早过了、早就换掉的工作）
-       要么别写，要么写成已发生的历史；只有仍然成立的才写成现在的状况。
+    5. **用「今天」判断时效与年份。** 已经过期的事（"下周考试"而那天早过了、早就换掉的工作）
+       要么别写，要么写成已发生的历史；只有仍然成立的才写成现在的状况；
+       跨年时间必须按「今天」准确推算（例如 2026 年 12 月说“1 月中旬年会”是 2027 年 1 月，不要写错年份）。
        「待跟进」一节尤其如此——已经了结的不要再挂着。
-    6. **每条观察都要有归宿。** 与某一节契合的写进那一节；长期成立、
-       但哪一节都不太契合的（过敏、忌口、硬性约束、忌称……）**一律写进「固定事实」**。
-       **绝对不许因为"分节不合适"就把事实丢掉**——篇幅不够时用「（暂无）」占位。
-       只有一次性的、以后不会再有用的内容才可以不要。
-    7. 用**观察本身的语言**输出（观察是中文就写中文）。
-    8. 输出就是画像正文本身——不要前言、不要解释、不要元评论、不要复述这些要求。
+    6. **严格区分现实事实与角色扮演/OC 自设/玩梗/临时点单。**
+       - 群聊中常见的戏言、自设 OC 设定（如“本体是战舰/200公里长/半能量半机械/类坐标引擎”“自称吾/神兽”等）
+         和互相调侃，**严禁**写入「生活与处境」「固定事实」；若用户长期创作 OC 设定，
+         只可在「关注与兴趣」中写明“在创作某题材 OC 设定”，并在「交流风格」注明玩梗习惯。
+       - **一次性或临时性的角色扮演/语音/成人向点单**（如要求用日语语音回复、ASMR、特定场景扮演等）
+         **绝不得**升格为「固定事实」或长期对话规则；只有用户明确提出、面向通用日常协作的硬性边界
+         （如不删电脑文件、汇报精简）才可记入「固定事实」。
+    7. **长期硬事实要有归宿，琐碎闲聊果断丢弃。** 长期成立、但与前面各节不太契合的现实硬事实
+       （过敏、忌口、硬性约束、忌称……）写进「固定事实」，不要因为分节不契合而丢掉；
+       反之，一次性玩笑、瞬时打卡流水、无长期价值的琐事直接丢弃，不要为了塞满各节而堆砌。
+    8. 用**观察本身的语言**输出（观察是中文就写中文）。
+    9. 输出就是画像正文本身——不要前言、不要解释、不要元评论、不要复述这些要求。
 
     固定分节（按此顺序，节标题原样使用）：
 
@@ -140,7 +153,7 @@ def profile_prompt(
     {observations_text}
     </observations>
 
-    硬上限：{max_tokens} token。宁可短而准，不要长而虚。
+    硬上限：{max_tokens} token（正文请精炼控制在 1500–2500 字以内，避免重复条目，确保完整写完全部 7 个固定分节不中途截断）。宁可短而准，不要长而散。
     """)
 
     return template.format(
@@ -170,6 +183,51 @@ def _format_observations(
     return "\n".join(lines)
 
 
+async def _fetch_peer_explicit_observations(
+    db: AsyncSession,
+    workspace_name: str,
+    observed: str,
+    limit: int,
+) -> tuple[list[tuple[str, datetime]], bool]:
+    """按 ``(workspace_name, observed)`` 跨 observer 聚合 explicit 观察并按内容去重。
+
+    ``Peer.internal_metadata["profile"]`` 是全局 per user 粒度；若只读单群的
+    ``(observer, observed)`` collection，某个群的 dream 会用单群观察覆盖全局画像。
+    此处聚合该 ``observed`` 在当前 workspace 下全部有效 explicit 观察（按内容去重），
+    用 ``limit + 1`` 判断是否真实截断，最后按时间正序返回。
+    """
+    stmt = (
+        select(models.Document.content, models.Document.created_at)
+        .where(
+            models.Document.workspace_name == workspace_name,
+            models.Document.observed == observed,
+            models.Document.level == "explicit",
+            models.Document.deleted_at.is_(None),
+        )
+        .order_by(models.Document.created_at.desc(), models.Document.id.desc())
+        .limit((limit + 1) * 3)
+    )
+    rows = (await db.execute(stmt)).all()
+
+    seen: set[str] = set()
+    deduped: list[tuple[str, datetime]] = []
+    for content, created_at in rows:
+        key = content.strip()
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        deduped.append((content, created_at))
+        if len(deduped) > limit:
+            break
+
+    truncated = len(deduped) > limit
+    if truncated:
+        deduped = deduped[:limit]
+
+    deduped.reverse()
+    return deduped, truncated
+
+
 async def compress_profile(
     workspace_name: str,
     observer: str,
@@ -180,16 +238,16 @@ async def compress_profile(
 ) -> schemas.PeerProfile | None:
     """压缩某个 peer 的长期印象并落库。
 
-    读取的是 ``(observer, observed)`` collection（§16.4 已证 deriver 对同一 observed
-    写出的内容与 observer 无关），但**写入 observed 自己的** ``internal_metadata``——
-    这就是"全局 per user"的粒度（§18.6）。
+    按 ``(workspace_name, observed)`` 跨 observer 聚合全部 explicit 观察并去重后压缩，
+    写入 ``observed`` 自己的 ``internal_metadata``（全局 per user 粒度），
+    避免某个群的 dream 用单群观察覆盖全局画像。
 
     这个函数**不会抛异常**：它是 dream 的收尾增强步骤，失败只该告警，不该影响
     dream 已经产出的 deductive/inductive 结果（§19.8 方案 B 的独立性要求）。
 
     Args:
         workspace_name: 工作区名
-        observer: 读取哪个 observer 的 collection
+        observer: 触发本次 dream 的 observer（仅用于遥测与日志归因）
         observed: 被观察者，同时也是画像的归属者
         run_id: 上游 dream 的 run_id，仅用于遥测串联
         task_name: 上游 dream 的 metric task 名；给了就记进度指标
@@ -200,21 +258,27 @@ async def compress_profile(
     if not settings.PROFILE.ENABLED:
         return None
 
-    # 局部导入：`src.crud.representation` 会在模块级导入 `src.dreamer.dream_scheduler`，
-    # 从而触发 `src.dreamer.__init__` → orchestrator → 本模块。放在模块级会构成循环导入
-    # （与本仓库里 `surprisal` 的处理方式一致）。
-    from src.crud.representation import RepresentationManager
+    if any(
+        observed.startswith(prefix)
+        for prefix in settings.DERIVER.IGNORED_OBSERVED_PREFIXES
+        if prefix
+    ):
+        logger.debug(
+            "Skipping profile compression for ignored observed %s/%s",
+            workspace_name,
+            observed,
+        )
+        return None
 
     start = time.perf_counter()
     limit = settings.PROFILE.MAX_INPUT_OBSERVATIONS
-    manager = RepresentationManager(
-        workspace_name, observer=observer, observed=observed
-    )
 
     previous: schemas.PeerProfile | None = None
     # 第一个 DB 窗口：只读，取完全部需要的原料就关掉——外部调用期间绝不持有会话。
     async with tracked_db("profile.fetch_observations") as db:
-        documents, truncated = await manager.get_all_explicit(db, limit)
+        observations, truncated = await _fetch_peer_explicit_observations(
+            db, workspace_name, observed, limit
+        )
         if truncated:
             # 整体替换语义 + 截断 = 更早的原料会永久消失，所以把上一版画像带上一起压。
             try:
@@ -223,7 +287,6 @@ async def compress_profile(
                 )
             except ResourceNotFoundException:
                 previous = None
-        observations = [(doc.content, doc.created_at) for doc in documents]
 
     if not observations:
         logger.debug(

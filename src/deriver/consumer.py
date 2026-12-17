@@ -134,7 +134,6 @@ async def process_item(queue_item: models.QueueItem) -> None:
                 message_public_id,
                 validated.configuration,
             )
-            log_performance_metrics("summary", f"{workspace_name}_{message_id}")
 
             # Session profile shares this hook rather than the dream path: a dream is
             # scheduled per `(observer, observed)` collection, so a group with N members
@@ -149,6 +148,8 @@ async def process_item(queue_item: models.QueueItem) -> None:
                 validated.message_seq_in_session,
                 task_name=f"session_profile_{workspace_name}_{message_id}",
             )
+            log_performance_metrics("summary", f"{workspace_name}_{message_id}")
+            log_performance_metrics("session_profile", f"{workspace_name}_{message_id}")
 
     elif task_type == "dream":
         with sentry_sdk.start_transaction(name="process_dream_task", op="deriver"):

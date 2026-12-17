@@ -1,4 +1,5 @@
 import logging
+import re
 from typing import Any, Literal
 
 from sqlalchemy import exists, insert, select
@@ -21,6 +22,51 @@ from src.utils.queue_payload import (
 from src.utils.work_unit import construct_work_unit_key
 
 logger = logging.getLogger(__name__)
+
+_META_TAG_RE = re.compile(
+    r"\[(?:@[^\]]+|(?:图片|语音|表情|回复|视频|文件|转发|动画表情|戳一戳|分享|链接|卡片|合并转发)[^\]]*)\]"
+)
+_AT_MENTION_RE = re.compile(r"@[^\s@]+")
+_NON_WORD_RE = re.compile(r"[^\w\u4e00-\u9fff]+", re.UNICODE)
+_HAS_LETTER_OR_CJK_RE = re.compile(r"[A-Za-z\u4e00-\u9fff]")
+
+
+def is_ignored_observed(peer_name: str) -> bool:
+    """Return True if ``peer_name`` matches any configured ignored observed prefix."""
+    return any(
+        peer_name.startswith(prefix)
+        for prefix in settings.DERIVER.IGNORED_OBSERVED_PREFIXES
+        if prefix
+    )
+
+
+def is_low_value_for_deriver(content: str) -> bool:
+    """Return True when a message has no cross-turn memory value for deriver extraction.
+
+    Strips ``@mentions``, ``[图片...]``/``[语音...]``/``[表情...]``/``[回复...]`` meta tags,
+    and whitespace. Messages that are empty, pure digits/punctuation, a single repeated
+    character (e.g. ``哈哈哈哈``, ``1111``), or <= 2 effective characters are skipped.
+    """
+    if not content:
+        return True
+
+    cleaned = _META_TAG_RE.sub(" ", content)
+    cleaned = _AT_MENTION_RE.sub(" ", cleaned)
+    cleaned = cleaned.strip()
+    if not cleaned:
+        return True
+
+    effective = _NON_WORD_RE.sub("", cleaned).replace("_", "")
+    if not effective:
+        return True
+
+    if not _HAS_LETTER_OR_CJK_RE.search(effective):
+        return True
+
+    if len(set(effective.lower())) == 1:
+        return True
+
+    return len(effective) <= 2
 
 
 async def enqueue(payload: list[dict[str, Any]]) -> None:
@@ -345,14 +391,24 @@ async def generate_queue_records(
     if not conf.reasoning.enabled:
         return records
 
+    if is_ignored_observed(observed):
+        logger.debug("Skipping representation enqueue for ignored observed %s", observed)
+        return records
+
+    if is_low_value_for_deriver(str(message.get("content") or "")):
+        logger.debug(
+            "Skipping representation enqueue for low-value message %s from %s",
+            message_id,
+            observed,
+        )
+        return records
+
     # Collect all observers into a single list
     observers: list[str] = []
 
     if should_observe:
-        # Self-observation: the sender observes themselves
-        observers.append(observed)
-
         # Other peers who want to observe
+        other_observers: list[str] = []
         for peer_name, peer_conf in peers_with_configuration.items():
             if peer_name == observed:
                 continue
@@ -368,7 +424,14 @@ async def generate_queue_records(
             if session_peer_config is None or not session_peer_config.observe_others:
                 continue
 
-            observers.append(peer_name)
+            other_observers.append(peer_name)
+
+        # Include self-observation only when explicitly enabled or when no other
+        # active observer exists (preserves 1:1 / test behavior without mirror writes).
+        if settings.DERIVER.SELF_OBSERVATION_ENABLED or not other_observers:
+            observers.append(observed)
+
+        observers.extend(other_observers)
 
     # Create a single record with all observers (if any)
     if observers:

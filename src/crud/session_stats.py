@@ -81,6 +81,15 @@ def _roster_age_seconds(synced_at: Any) -> tuple[str | None, int | None]:
     return raw, max(0, int(age))
 
 
+def _is_ignored_peer(peer_name: str) -> bool:
+    """Return True if ``peer_name`` matches an ignored internal/bot prefix (e.g. ``self_``)."""
+    return any(
+        peer_name.startswith(prefix)
+        for prefix in settings.DERIVER.IGNORED_OBSERVED_PREFIXES
+        if prefix
+    )
+
+
 async def _find_duplicate_display_names(
     db: AsyncSession, workspace_name: str, session_name: str
 ) -> list[str]:
@@ -94,6 +103,11 @@ async def _find_duplicate_display_names(
     notice a collision, and the column is already indexed by the (ws, session) prefix.
     """
     name_expr = models.SessionPeer.internal_metadata.op("->>")("display_name")
+    ignored_clauses = [
+        ~models.SessionPeer.peer_name.startswith(prefix)
+        for prefix in settings.DERIVER.IGNORED_OBSERVED_PREFIXES
+        if prefix
+    ]
     rows = (
         await db.execute(
             select(name_expr.label("name"))
@@ -101,6 +115,7 @@ async def _find_duplicate_display_names(
                 models.SessionPeer.workspace_name == workspace_name,
                 models.SessionPeer.session_name == session_name,
                 name_expr.is_not(None),
+                *ignored_clauses,
             )
             .group_by(name_expr)
             .having(func.count() > 1)
@@ -141,18 +156,24 @@ async def get_session_stats(
 
     threshold = settings.SESSION_PROFILE.REGULAR_MIN_MESSAGES
     message_count = sum(n for _, n in rows)
-    regular = sum(1 for _, n in rows if n >= threshold)
-    occasional = len(rows) - regular
+    # 排除 bot 内部账号（如 self_superior / self_standard_*），避免本体与分身
+    # 被当成多个群成员计入发言人数、常驻榜或重名告警。
+    human_rows = [(peer, n) for peer, n in rows if not _is_ignored_peer(peer)]
+    regular = sum(1 for _, n in human_rows if n >= threshold)
+    occasional = len(human_rows) - regular
 
     metadata: dict[str, Any] = session.h_metadata or {}
     cfg = settings.SESSION_PROFILE
-    by_name = {peer: n for peer, n in rows}
+    by_name = {peer: n for peer, n in human_rows}
 
     owner_raw = metadata.get(cfg.OWNER_METADATA_KEY)
     owner = (
         owner_raw.strip() if isinstance(owner_raw, str) and owner_raw.strip() else None
     )
-    admins = _as_str_list(metadata.get(cfg.ADMINS_METADATA_KEY))
+    admins = [
+        a for a in _as_str_list(metadata.get(cfg.ADMINS_METADATA_KEY))
+        if not _is_ignored_peer(a)
+    ]
     # 平台事实里同一件事有两个来源：客户端"声明"的 role/title（名册），以及
     # Honcho 自己从消息里观察到的群名片。前者权威，后者兜底。
     declared_roles = _as_str_map(metadata.get(cfg.MEMBER_ROLES_METADATA_KEY))
@@ -162,7 +183,7 @@ async def get_session_stats(
     # lets a session description (and any caller) say "小白" instead of
     # "user_123456789012" without shipping a 157-entry roster. §27.
     top_n = settings.SESSION_PROFILE.TOP_SPEAKERS
-    loudest = sorted(rows, key=lambda r: (-r[1], r[0]))[:top_n] if top_n > 0 else []
+    loudest = sorted(human_rows, key=lambda r: (-r[1], r[0]))[:top_n] if top_n > 0 else []
 
     # One fetch covering both the sample and the admins — the latter need names too,
     # otherwise the roster arrives as a list of opaque ids the model cannot reuse.
@@ -193,7 +214,7 @@ async def get_session_stats(
     member_count = _as_int(metadata.get(cfg.MEMBER_COUNT_METADATA_KEY))
     # 名册可能过时（有人退群/新入群）。潜水数不该为负，也不该超出名册总数。
     lurker_count = (
-        max(0, member_count - len(rows)) if member_count is not None else None
+        max(0, member_count - len(human_rows)) if member_count is not None else None
     )
 
     synced_at, roster_age = _roster_age_seconds(
@@ -216,7 +237,7 @@ async def get_session_stats(
         roster_age_seconds=roster_age,
         roster_stale=roster_stale,
         message_count=message_count,
-        speaker_count=len(rows),
+        speaker_count=len(human_rows),
         regular_count=regular,
         occasional_count=occasional,
         lurker_count=lurker_count,

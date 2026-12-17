@@ -1,13 +1,16 @@
 import asyncio
 import logging
 import time
+from datetime import UTC, datetime
 from enum import Enum
 from functools import cache
 from inspect import cleandoc as c
 from typing import TypedDict
+from zoneinfo import ZoneInfo
 
 from nanoid import generate as generate_nanoid
-from sqlalchemy import update
+from sqlalchemy import cast, func, update
+from sqlalchemy.dialects.postgresql import JSONB, array
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src import schemas
@@ -111,12 +114,15 @@ def short_summary_prompt(
     return c(f"""
 You are a system that summarizes parts of a conversation to create a concise and accurate summary. Focus on capturing:
 
-1. Key facts and information shared (**Capture as many explicit facts as possible**)
+1. Key facts and information shared (focus on the most important explicit facts)
 2. User preferences, opinions, and questions
 3. Important context and requests
 4. Core topics discussed
 
-If there is a previous summary, ALWAYS make your new summary inclusive of both it and the new messages, therefore capturing the ENTIRE conversation. Prioritize key facts across the entire conversation.
+Rules:
+- Write the summary in the primary language of the conversation (e.g. Simplified Chinese for Chinese chats), keeping proper nouns and code identifiers as-is.
+- Distinguish real facts from group roleplay, persona quirks, jokes, and banter — do not record jokes or roleplay personas as real-world facts.
+- If there is a previous summary, merge it with the new messages concisely, compressing older lower-priority details and dropping transient chatter rather than accumulating endlessly. Prioritize key facts and recent developments.
 
 Provide a concise, factual summary that captures the essence of the conversation. Your summary should be detailed enough to serve as context for future messages, but brief enough to be helpful. Prefer a thorough chronological narrative over a list of bullet points.
 
@@ -143,14 +149,16 @@ def long_summary_prompt(
     return c(f"""
 You are a system that creates thorough, comprehensive summaries of conversations. Focus on capturing:
 
-1. Key facts and information shared (**Capture as many explicit facts as possible**)
+1. Key facts and information shared (focus on the most important explicit facts)
 2. User preferences, opinions, and questions
 3. Important context and requests
 4. Core topics discussed in detail
-5. User's apparent emotional state and personality traits
-6. Important themes and patterns across the conversation
+5. Important themes and patterns across the conversation
 
-If there is a previous summary, ALWAYS make your new summary inclusive of both it and the new messages, therefore capturing the ENTIRE conversation. Prioritize key facts across the entire conversation.
+Rules:
+- Write the summary in the primary language of the conversation (e.g. Simplified Chinese for Chinese chats), keeping proper nouns and code identifiers as-is.
+- Distinguish real facts from group roleplay, persona quirks, jokes, and banter — do not record jokes or roleplay personas as real-world facts.
+- If there is a previous summary, merge it with the new messages concisely, compressing older lower-priority details and dropping transient chatter rather than accumulating endlessly. Prioritize key facts and recent developments.
 
 Provide a thorough and detailed summary that captures the essence of the conversation. Your summary should serve as a comprehensive record of the important information in this conversation. Prefer an exhaustive chronological narrative over a list of bullet points.
 
@@ -682,7 +690,7 @@ async def _save_summary(
     label_value = summary["summary_type"]
 
     try:
-        session = await crud.get_session(db, session_name, workspace_name)
+        await crud.get_session(db, session_name, workspace_name)
     except ResourceNotFoundException:
         # If session doesn't exist, we can't save the summary
         logger.warning(
@@ -690,20 +698,30 @@ async def _save_summary(
         )
         return
 
-    # Use SQLAlchemy update() with PostgreSQL's || operator to properly merge JSONB
-    # We need to merge the new summary into the existing summaries structure
-    update_data = {}
-    existing_summaries = session.internal_metadata.get(SUMMARIES_KEY, {})
-    existing_summaries[label_value] = summary
-    update_data[SUMMARIES_KEY] = existing_summaries
+    # Atomically set only internal_metadata['summaries'][label_value] via jsonb_set
+    # so concurrent SHORT and LONG summary saves cannot clobber each other.
+    summaries_obj = func.coalesce(
+        models.Session.internal_metadata[SUMMARIES_KEY],
+        cast({}, JSONB),
+    )
+    updated_summaries = func.jsonb_set(
+        summaries_obj,
+        array([label_value]),
+        cast(summary, JSONB),
+        True,
+    )
+    updated_metadata = func.jsonb_set(
+        func.coalesce(models.Session.internal_metadata, cast({}, JSONB)),
+        array([SUMMARIES_KEY]),
+        updated_summaries,
+        True,
+    )
 
     stmt = (
         update(models.Session)
         .where(models.Session.workspace_name == workspace_name)
         .where(models.Session.name == session_name)
-        .values(
-            internal_metadata=models.Session.internal_metadata.op("||")(update_data)
-        )
+        .values(internal_metadata=updated_metadata)
     )
 
     await db.execute(stmt)
@@ -977,11 +995,35 @@ async def get_session_context_formatted(
         return ""
 
 
+def _format_local_timestamp(dt: datetime | None) -> str:
+    """Format a message timestamp in ``settings.REPRESENTATION.TIMEZONE``."""
+    if dt is None:
+        return ""
+    aware = dt if dt.tzinfo is not None else dt.replace(tzinfo=UTC)
+    try:
+        local = aware.astimezone(ZoneInfo(settings.REPRESENTATION.TIMEZONE))
+    except Exception:
+        local = aware.astimezone(UTC)
+    return local.strftime("%Y-%m-%d %H:%M")
+
+
 def _format_messages(messages: list[models.Message]) -> str:
     """
-    Format a list of messages into a string by concatenating their content and
-    prefixing each with the peer name.
+    Format a list of messages into a string with local timestamps and display names
+    (``name(short_id)`` when ``metadata.user_name`` is present, falling back to ``peer_name``).
     """
     if len(messages) == 0:
         return ""
-    return "\n".join([f"{msg.peer_name}: {msg.content}" for msg in messages])
+    lines: list[str] = []
+    for msg in messages:
+        raw_name = (msg.h_metadata or {}).get("user_name")
+        if isinstance(raw_name, str) and raw_name.strip():
+            speaker = f"{raw_name.strip()}({crud.short_peer_id(msg.peer_name)})"
+        else:
+            speaker = msg.peer_name
+        ts = _format_local_timestamp(msg.created_at)
+        if ts:
+            lines.append(f"[{ts}] {speaker}: {msg.content}")
+        else:
+            lines.append(f"{speaker}: {msg.content}")
+    return "\n".join(lines)

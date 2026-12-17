@@ -1,5 +1,8 @@
 import logging
+import re
 import time
+from datetime import UTC, datetime
+from zoneinfo import ZoneInfo
 
 from nanoid import generate as generate_nanoid
 
@@ -32,9 +35,20 @@ from src.utils.representation import PromptRepresentation, Representation
 from src.utils.retryable_errors import is_retryable_error
 from src.utils.tokens import track_deriver_input_tokens
 
+from .enqueue import is_low_value_for_deriver
 from .prompts import estimate_deriver_prompt_tokens, minimal_deriver_prompt
 
 logger = logging.getLogger(__name__)
+
+
+_INVISIBLE_NAME_RE = re.compile(r"[\s\u2800\u200b-\u200f\u2060\u3164\ufeff\u00a0]+")
+
+
+def _sanitize_display_name(display_name: str | None) -> str:
+    raw = (display_name or "").strip()
+    if not raw or not _INVISIBLE_NAME_RE.sub("", raw):
+        return ""
+    return raw
 
 
 def speaker_label(peer_name: str, display_name: str | None) -> str:
@@ -43,7 +57,7 @@ def speaker_label(peer_name: str, display_name: str | None) -> str:
     Falls back to the bare peer id when no card was observed, so a session that never
     supplied one degrades to the previous behaviour rather than to something ambiguous.
     """
-    cleaned = (display_name or "").strip()
+    cleaned = _sanitize_display_name(display_name)
     if not cleaned:
         return peer_name
     return f"{cleaned}({crud.short_peer_id(peer_name)})"
@@ -59,9 +73,20 @@ def observed_display_names(messages: list[Message]) -> dict[str, str]:
     names: dict[str, str] = {}
     for message in messages:
         raw = (message.h_metadata or {}).get("user_name")
-        if isinstance(raw, str) and raw.strip():
-            names[message.peer_name] = raw.strip()
+        if isinstance(raw, str):
+            cleaned = _sanitize_display_name(raw)
+            if cleaned:
+                names[message.peer_name] = cleaned
     return names
+
+
+def _to_local_datetime(dt: datetime) -> datetime:
+    """Convert a message timestamp into ``settings.REPRESENTATION.TIMEZONE``."""
+    aware = dt if dt.tzinfo is not None else dt.replace(tzinfo=UTC)
+    try:
+        return aware.astimezone(ZoneInfo(settings.REPRESENTATION.TIMEZONE))
+    except Exception:
+        return aware.astimezone(UTC)
 
 
 def _get_deriver_model_config() -> ConfiguredModelSettings:
@@ -149,7 +174,7 @@ async def process_representation_tasks_batch(
     formatted_messages = "\n".join(
         format_new_turn_with_timestamp(
             msg.content,
-            msg.created_at,
+            _to_local_datetime(msg.created_at),
             speaker_label(msg.peer_name, display_names.get(msg.peer_name)),
         )
         for msg in messages
@@ -182,6 +207,27 @@ async def process_representation_tasks_batch(
     # Track token usage - count only tokens from messages being processed
     prompt_tokens = estimate_deriver_prompt_tokens(custom_instructions)
     queue_item_message_ids_set = set(queue_item_message_ids)
+
+    # Fallback guard: skip LLM call if all target messages in this batch are low-value.
+    target_messages = [
+        msg
+        for msg in messages
+        if msg.peer_name == observed
+        and (not queue_item_message_ids_set or msg.id in queue_item_message_ids_set)
+    ]
+    if target_messages and all(
+        is_low_value_for_deriver(msg.content) for msg in target_messages
+    ):
+        logger.debug(
+            "Skipping deriver LLM call for low-value batch %s:%s (%s/%s, observed=%s)",
+            earliest_message.id,
+            latest_message.id,
+            latest_message.workspace_name,
+            latest_message.session_name,
+            observed,
+        )
+        return
+
     messages_tokens = sum(
         msg.token_count for msg in messages if msg.id in queue_item_message_ids_set
     )
@@ -269,8 +315,8 @@ async def process_representation_tasks_batch(
     successful_observer_count = 0
     save_errors: list[tuple[str, Exception]] = []
     if observations.is_empty() or not message_ids:
-        logger.warning(
-            "Deriver generated zero observations for messages %s:%s in %s/%s!",
+        logger.debug(
+            "Deriver generated zero observations for messages %s:%s in %s/%s",
             earliest_message.id,
             latest_message.id,
             latest_message.workspace_name,

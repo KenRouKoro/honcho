@@ -514,6 +514,13 @@ class TestRefreshSessionProfile:
         await _add_observations(
             db_session, seeded_session.workspace_name, seeded_session.name, ["a", "b"]
         )
+        # Seed a previous profile whose sample_messages is within MIN_MESSAGES_BETWEEN of 64.
+        await crud.set_session_profile(
+            db_session,
+            seeded_session.workspace_name,
+            schemas.SessionProfile(text="## 旧\n- 已有", sample_messages=50),
+            session_name=seeded_session.name,
+        )
 
         with patch(
             "src.dreamer.session_profile.honcho_llm_call", new=AsyncMock()
@@ -677,6 +684,10 @@ class TestRefreshSessionProfile:
                 2,
             ),
             patch(
+                "src.dreamer.session_profile.settings.SESSION_PROFILE.MIN_MESSAGES_BETWEEN",
+                50,
+            ),
+            patch(
                 "src.dreamer.session_profile.honcho_llm_call",
                 new=AsyncMock(return_value=_llm_response()),
             ) as mock_call,
@@ -741,6 +752,10 @@ class TestFirstBuildSampling:
                 5,
             ),
             patch(
+                "src.dreamer.session_profile.settings.SESSION_PROFILE.MIN_MESSAGES_BETWEEN",
+                50,
+            ),
+            patch(
                 "src.dreamer.session_profile.honcho_llm_call",
                 new=AsyncMock(return_value=_llm_response()),
             ) as mock_call,
@@ -767,6 +782,10 @@ class TestFirstBuildSampling:
             patch(
                 "src.dreamer.session_profile.settings.SESSION_PROFILE.MAX_INPUT_OBSERVATIONS",
                 5,
+            ),
+            patch(
+                "src.dreamer.session_profile.settings.SESSION_PROFILE.MIN_MESSAGES_BETWEEN",
+                50,
             ),
             patch(
                 "src.dreamer.session_profile.honcho_llm_call",
@@ -803,6 +822,10 @@ class TestFirstBuildSampling:
             patch(
                 "src.dreamer.session_profile.settings.SESSION_PROFILE.MAX_INPUT_OBSERVATIONS",
                 5,
+            ),
+            patch(
+                "src.dreamer.session_profile.settings.SESSION_PROFILE.MIN_MESSAGES_BETWEEN",
+                50,
             ),
             patch(
                 "src.dreamer.session_profile.honcho_llm_call",
@@ -986,3 +1009,47 @@ class TestContextRouteExposure:
         # The peer-scoped fields are still dropped under the allowlist.
         assert data["peer_card"] is None
         assert data["peer_profile"] is None
+
+
+class TestSessionStatsExcludesIgnoredBotPeers:
+    async def test_self_prefixed_bots_excluded_from_speakers_and_duplicates(
+        self,
+        db_session: AsyncSession,
+        seeded_session: models.Session,
+    ):
+        ws = seeded_session.workspace_name
+        sid = seeded_session.name
+        base = datetime.datetime(2026, 1, 2, tzinfo=datetime.UTC)
+        for bot_name in ("self_superior", f"self_standard_{sid}"):
+            db_session.add(models.Peer(name=bot_name, workspace_name=ws))
+        await db_session.flush()
+
+        seq = 65
+        for bot_name, cnt in (("self_superior", 80), (f"self_standard_{sid}", 70)):
+            for _ in range(cnt):
+                seq += 1
+                db_session.add(
+                    models.Message(
+                        session_name=sid,
+                        peer_name=bot_name,
+                        content="bot reply",
+                        workspace_name=ws,
+                        seq_in_session=seq,
+                        token_count=2,
+                        created_at=base,
+                    )
+                )
+        await db_session.commit()
+        await _add_display_names(
+            db_session,
+            seeded_session,
+            {"self_superior": "祥凤", f"self_standard_{sid}": "祥凤"},
+        )
+
+        stats = await crud.get_session_stats(db_session, ws, session_name=sid)
+        assert stats is not None
+        assert stats.message_count == 64 + 150
+        assert stats.speaker_count == 3
+        assert stats.lurker_count == 7
+        assert all(not s.peer_name.startswith("self_") for s in stats.top_speakers)
+        assert "祥凤" not in stats.duplicate_display_names

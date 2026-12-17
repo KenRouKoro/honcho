@@ -20,6 +20,7 @@ from sqlalchemy.exc import IntegrityError
 from src import models
 from src.config import settings
 from src.dependencies import tracked_db
+from src.dreamer.dream_due import enqueue_due_dreams
 from src.models import QueueItem
 from src.reconciler.sync_vectors import record_pending_embeddings_backlog
 
@@ -97,6 +98,7 @@ class ReconcilerScheduler:
             self._shutdown_event: asyncio.Event = asyncio.Event()
             # Track next run time for each task
             self._next_run: dict[str, datetime] = {}
+            self._next_dream_scan: datetime | None = None
             ReconcilerScheduler._initialized = True
 
     @classmethod
@@ -116,6 +118,9 @@ class ReconcilerScheduler:
         now = datetime.now(timezone.utc)
         for task_name, task in RECONCILER_TASKS.items():
             self._next_run[task_name] = now + timedelta(seconds=task.interval_seconds)
+        # Run due-dream compensation immediately on startup (if inside the allowed
+        # dream window) to recover any in-memory timers lost across restarts.
+        self._next_dream_scan = now if settings.DREAM.ENABLED else None
 
         self._scheduler_task = asyncio.create_task(self._scheduler_loop())
         logger.info(
@@ -142,6 +147,7 @@ class ReconcilerScheduler:
 
         self._scheduler_task = None
         self._next_run.clear()
+        self._next_dream_scan = None
         logger.info("ReconcilerScheduler stopped")
 
     async def _scheduler_loop(self) -> None:
@@ -185,9 +191,28 @@ class ReconcilerScheduler:
                             seconds=task.interval_seconds
                         )
 
+                # Periodic due-dream compensation scan (off-peak window enforced inside)
+                if (
+                    settings.DREAM.ENABLED
+                    and self._next_dream_scan is not None
+                    and now >= self._next_dream_scan
+                ):
+                    try:
+                        await enqueue_due_dreams()
+                    except Exception as e:
+                        logger.exception("Error in due-dream compensation scan")
+                        if settings.SENTRY.ENABLED:
+                            sentry_sdk.capture_exception(e)
+                    self._next_dream_scan = now + timedelta(
+                        seconds=settings.DREAM.DUE_POLL_INTERVAL_SECONDS
+                    )
+
                 # Calculate sleep time until next task is due
-                if self._next_run:
-                    next_task_time = min(self._next_run.values())
+                upcoming = list(self._next_run.values())
+                if settings.DREAM.ENABLED and self._next_dream_scan is not None:
+                    upcoming.append(self._next_dream_scan)
+                if upcoming:
+                    next_task_time = min(upcoming)
                     sleep_seconds = max(
                         1.0,  # At least 1 second to avoid busy loop
                         (next_task_time - datetime.now(timezone.utc)).total_seconds(),

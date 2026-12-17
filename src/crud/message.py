@@ -14,10 +14,15 @@ from src.dependencies import tracked_db
 from src.embedding_client import embedding_client
 from src.telemetry.events import EmbeddingCallPurpose
 from src.utils.filter import apply_filter
-from src.utils.formatting import ILIKE_ESCAPE_CHAR, escape_ilike_pattern
+from src.utils.formatting import (
+    ILIKE_ESCAPE_CHAR,
+    escape_ilike_pattern,
+    utc_now_iso,
+)
 from src.utils.types import embedding_call_purpose
 from src.vector_store import get_external_vector_store
 
+from .display_name import record_session_display_names
 from .peer import reject_scope_peers
 from .session import get_or_create_session
 
@@ -495,6 +500,31 @@ async def create_messages(
                 db.add_all(pending_rows)
 
     await db.commit()
+
+    # Best-effort display_name persistence on message ingest so session_stats
+    # and prompts have group cards even before (or when) deriver skips messages.
+    display_names: dict[str, str] = {}
+    for message_obj in message_objects:
+        raw_name = (message_obj.h_metadata or {}).get("user_name")
+        if isinstance(raw_name, str) and raw_name.strip():
+            display_names[message_obj.peer_name] = raw_name.strip()
+    if display_names:
+        try:
+            await record_session_display_names(
+                db,
+                workspace_name,
+                session_name=session_name,
+                names=display_names,
+                seen_at=utc_now_iso(),
+            )
+        except Exception:
+            await db.rollback()
+            logger.warning(
+                "Failed to record display names on message ingest for %s/%s",
+                workspace_name,
+                session_name,
+                exc_info=True,
+            )
 
     return message_objects
 

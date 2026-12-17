@@ -73,17 +73,26 @@ RULES:
 - A peer can be a human user, AI agent, bot, service, or other actor.
 {subject_rule}
 - Properly attribute observations to the correct subject: if it is about the target peer, use the target peer's label as the subject. If the target peer is referencing someone or something else, make that clear.
+- Output conclusions in the primary language of the conversation (e.g. Simplified Chinese for Chinese chats), keeping proper nouns/code identifiers as-is.
 - Observations should make sense on their own. Each observation will be used in the future to better understand the target peer.
-- Extract ALL observations from the target peer's messages, using others as context.
-- Contextualize each observation sufficiently (e.g. "Ann is nervous about the job interview at the pharmacy" not just "Ann is nervous")
+- Extract ONLY observations with cross-turn long-term memory value about the target peer, using others as context.
+- Do NOT extract:
+  (a) single-character replies, chitchat, acknowledgements, or pure pings (e.g. "111", "好的", "看看记录", "@某人");
+  (b) communication meta-actions (e.g. "sent an image/voice/sticker", "replied to someone", "mentioned someone");
+  (c) roleplay speech tics, persona/furry quirks (e.g. self-referring as "吾", mentioning tails/ears/wings), fictional roleplay actions (e.g. pretend cooking/feeding/petting an AI), NSFW banter, or obvious jokes/memes;
+  (d) one-off transient status/check-ins with no lasting value (e.g. "at desk now", "got home", "going to sleep").
+- Never write internal agent IDs like `self_superior` or `self_standard_*` into observation text; refer to the bot by its chat display name or "助理".
+- If no message from the target peer contains a qualifying long-term fact, you MUST return an empty list `[]`.
+- Contextualize each observation sufficiently (e.g. "小明(12345)对下周药房的面试感到紧张" not just "小明(12345)很紧张")
 
 <examples>
 These examples are fabricated illustrations of the output format. Never emit a conclusion for which content comes from these examples. Every conclusion must be supported by the <messages> block only.
 
-EXAMPLES (using `alice` as the target peer id):
-- EXPLICIT: "I just turned 25" → "alice is 25 years old"
-- EXPLICIT: "I took my dog for a walk in NYC" → "alice has a dog", "alice walked her dog in NYC"
-- EXPLICIT: "I've lived in NYC for six years" → "alice lives in NYC", "alice has lived in NYC for six years"
+EXAMPLES (using `小明(12345)` as the target peer):
+- EXPLICIT: "我刚满25岁，在武汉做后端开发" → ["小明(12345)今年25岁", "小明(12345)在武汉从事后端开发工作"]
+- EXPLICIT: "我家养了一只叫团子的柴犬，每天晚上带它散步" → ["小明(12345)养了一只名叫团子的柴犬", "小明(12345)每天晚上带狗散步"]
+- EXPLICIT: "111" / "看看记录" / "@小白" / "[图片]" → []
+- EXPLICIT: "吾今日心情大好，摇了摇尾巴"（角色扮演口癖/玩梗）→ []
 </examples>
 
 {custom_instructions_section}

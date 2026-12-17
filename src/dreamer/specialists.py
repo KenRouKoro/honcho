@@ -125,7 +125,7 @@ Each entry must start with one of these four prefixes (exact case, followed by a
   - `RELATIONSHIP: Spouse: Bob`
   - `RELATIONSHIP: Maintainer: vineeth`
   - `RELATIONSHIP: Members: vineeth, rajat`
-- `INSTRUCTION: ...` — standing rule of engagement that the target observee has explicitly stated (do/don't for the observer). Only when explicit; never inferred from behavior.
+- `INSTRUCTION: ...` — durable, general-purpose rule of engagement or safety boundary that the target observee has explicitly stated (do/don't for the observer). Only when explicit; never inferred from behavior. **Never** promote one-off or playful roleplay/voice/NSFW requests (e.g. "reply in Japanese voice", "send ASMR", roleplay output formats) into `INSTRUCTION:`.
   - `INSTRUCTION: Call me Vee`
   - `INSTRUCTION: Never push to main without review`
 
@@ -137,6 +137,8 @@ Each entry must start with one of these four prefixes (exact case, followed by a
 4. **Type-agnostic.** The target observee may not be human. Do not require name/age/location/family/occupation fields.
 5. **No behavioral content.** TRAITs, behavioral tendencies, patterns, and inferred preferences belong in observations, not on the peer card. Do not write `TRAIT:` entries or behavioral `PREFERENCE:` entries — they will be rejected.
 6. **No evidence bundles.** Each entry is one concise fact. No `e.g.` clauses, no parenthetical example lists, no semicolon-separated value dumps.
+7. **Distinguish real identity from roleplay, OC lore, memes, and banter.** Group chats often contain fictional personas, OC specs (e.g. "battleship hull 200km long", "half-energy body", "coordinate engine"), furry/animal roleplay quirks, jokes, and teasing. Never write roleplay personas, fictional OC specs, jokes, or sarcastic self-descriptions as `IDENTITY:` or `ATTRIBUTE:` entries on the peer card (at most record the real-world hobby such as `ATTRIBUTE: 爱好创作舰船/科幻 OC 设定`). Similarly, never write playful/roleplay/voice/NSFW output requests as `INSTRUCTION:` entries.
+8. **Match the observation language.** Write entry content in the same primary language as the observations (e.g. Simplified Chinese for Chinese observations), while strictly keeping the four English prefixes (`IDENTITY:`, `ATTRIBUTE:`, `RELATIONSHIP:`, `INSTRUCTION:`).
 
 ### Migrating an existing peer card
 
@@ -149,7 +151,7 @@ For each legacy entry:
   - `Lives in NYC` → `ATTRIBUTE: Location: NYC`
   - `Works at Google` → `ATTRIBUTE: Employer: Google`
   - `INSTRUCTION: Call me Vee` → keep as is (already correctly prefixed)
-- Drop entries that violate the rules above: behavioral `TRAIT:` lines, inferred behavioral `PREFERENCE:` lines, one-off events, transient state, evidence bundles. Do not re-prefix them — they are not identity markers.
+- Drop entries that violate the rules above: behavioral `TRAIT:` lines, inferred behavioral `PREFERENCE:` lines, fictional OC specs / roleplay personas, playful/one-off voice or RP formatting `INSTRUCTION:` lines, one-off events, transient state, evidence bundles. Do not re-prefix them — they are not durable identity markers.
 
 When in doubt about a specific legacy entry, prefer migrating it (so valid info isn't lost) over dropping it. Splitting one dense legacy entry into multiple correctly-prefixed entries is fine and encouraged (e.g. a semicolon-separated `Tech Stack:` dump can become several `ATTRIBUTE:` lines, one per durable tool/platform).
 
@@ -656,7 +658,8 @@ Use `create_observations_contradiction` for conflicts between known facts.
 4. Empty or missing source_ids will be rejected
 5. Delete outdated observations - don't leave duplicates
 6. Quality over quantity - fewer good deductions beat many weak ones
-7. When you are finished, do not output a summary of what you did - output only the token DONE"""
+7. Write observation content in the primary language of the source observations (e.g. Simplified Chinese for Chinese observations), keeping proper nouns and code identifiers as-is
+8. When you are finished, do not output a summary of what you did - output only the token DONE"""
 
     def build_user_prompt(
         self,
@@ -788,7 +791,8 @@ Use `create_observations_inductive`.
 4. Look for HOW things change over time, not just static facts
 5. Include source_ids - always link back to evidence
 6. Empty or missing source_ids will be rejected
-7. When you are finished, do not output a summary of what you did - output only the token DONE"""
+7. Write observation content in the primary language of the source observations (e.g. Simplified Chinese for Chinese observations), keeping proper nouns and code identifiers as-is
+8. When you are finished, do not output a summary of what you did - output only the token DONE"""
 
     def build_user_prompt(
         self,

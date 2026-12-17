@@ -1,5 +1,6 @@
-"""Read-only count of the collections whose next dream is due. Enqueues nothing."""
+"""Due-dream detection and reconciler compensation enqueueing."""
 
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from logging import getLogger
 from typing import Any, cast
@@ -10,6 +11,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from src import models
 from src.config import settings
+from src.dependencies import tracked_db
+from src.dreamer.dream_scheduler import (
+    DreamWindow,
+    clamp_wake_to_window,
+    effective_dream_window,
+)
 from src.schemas import DreamType
 from src.utils.config_helpers import get_configuration
 from src.utils.work_unit import construct_work_unit_key
@@ -17,15 +24,49 @@ from src.utils.work_unit import construct_work_unit_key
 logger = getLogger(__name__)
 
 
-async def count_due_dreams(db: AsyncSession) -> int:
-    """Count collections past the threshold, the idle timeout, the min-hours gate, any earlier attempt, and the session's dream setting."""
+@dataclass(frozen=True)
+class DueDreamCandidate:
+    """A collection whose next dream is due."""
+
+    workspace_name: str
+    observer: str
+    observed: str
+    dream_type: DreamType
+    session_name: str
+    documents_since_last_dream: int
+    document_threshold: int
+
+
+def _is_ignored_observed(peer_name: str) -> bool:
+    return any(
+        peer_name.startswith(prefix)
+        for prefix in settings.DERIVER.IGNORED_OBSERVED_PREFIXES
+        if prefix
+    )
+
+
+def _is_in_dream_window(window: DreamWindow | None, now: datetime) -> bool:
+    """Return True when ``now`` falls inside ``window`` (or when no window is set)."""
+    if window is None:
+        return True
+    clamped = clamp_wake_to_window(now, window.start_hour, window.end_hour, window.tz)
+    return clamped <= now
+
+
+async def find_due_dreams(
+    db: AsyncSession,
+    *,
+    check_allowed_window: bool = False,
+    now: datetime | None = None,
+) -> list[DueDreamCandidate]:
+    """Find collections past the threshold, idle timeout, min-hours gate, earlier attempts, and dream config."""
     dream_types = [
         DreamType(dream_type)
         for dream_type in settings.DREAM.ENABLED_TYPES
         if dream_type == DreamType.OMNI.value
     ]
     if not settings.DREAM.ENABLED or not dream_types:
-        return 0
+        return []
 
     explicit_counts = (
         select(
@@ -40,7 +81,10 @@ async def count_due_dreams(db: AsyncSession) -> int:
                 )
             )[1].label("newest_session_name"),
         )
-        .where(models.Document.level == "explicit")
+        .where(
+            models.Document.level == "explicit",
+            models.Document.deleted_at.is_(None),
+        )
         .group_by(
             models.Document.workspace_name,
             models.Document.observer,
@@ -68,9 +112,10 @@ async def count_due_dreams(db: AsyncSession) -> int:
         )
     ).all()
 
-    now = datetime.now(UTC)
-    idle_cutoff = now - timedelta(minutes=settings.DREAM.IDLE_TIMEOUT_MINUTES)
-    candidates: dict[str, tuple[str, str, datetime]] = {}
+    current_time = now or datetime.now(UTC)
+    idle_cutoff = current_time - timedelta(minutes=settings.DREAM.IDLE_TIMEOUT_MINUTES)
+    threshold = settings.DREAM.DOCUMENT_THRESHOLD
+    candidates: dict[str, tuple[DueDreamCandidate, datetime]] = {}
 
     for row in rows:
         workspace_name = cast(str, row[0])
@@ -81,11 +126,14 @@ async def count_due_dreams(db: AsyncSession) -> int:
         newest_created_at = cast("datetime | None", row[5])
         newest_session_name = cast("str | None", row[6])
 
+        if _is_ignored_observed(observed):
+            continue
+
         dream_metadata: dict[str, Any] = (internal_metadata or {}).get("dream", {})
         since_last_dream = explicit_count - int(
             dream_metadata.get("last_dream_document_count", 0)
         )
-        if since_last_dream < settings.DREAM.DOCUMENT_THRESHOLD:
+        if since_last_dream < threshold:
             continue
 
         if newest_created_at is None or newest_created_at > idle_cutoff:
@@ -95,7 +143,7 @@ async def count_due_dreams(db: AsyncSession) -> int:
             continue
 
         last_dream_at = cast("str | None", dream_metadata.get("last_dream_at"))
-        if last_dream_at and _within_min_hours_gate(last_dream_at, now):
+        if last_dream_at and _within_min_hours_gate(last_dream_at, current_time):
             continue
 
         for dream_type in dream_types:
@@ -109,13 +157,20 @@ async def count_due_dreams(db: AsyncSession) -> int:
                 },
             )
             candidates[work_unit_key] = (
-                workspace_name,
-                newest_session_name,
+                DueDreamCandidate(
+                    workspace_name=workspace_name,
+                    observer=observer,
+                    observed=observed,
+                    dream_type=dream_type,
+                    session_name=newest_session_name,
+                    documents_since_last_dream=since_last_dream,
+                    document_threshold=threshold,
+                ),
                 newest_created_at,
             )
 
     if not candidates:
-        return 0
+        return []
 
     attempt_rows = (
         await db.execute(
@@ -135,27 +190,83 @@ async def count_due_dreams(db: AsyncSession) -> int:
     }
 
     unattempted = [
-        (workspace_name, session_name)
-        for work_unit_key, (
-            workspace_name,
-            session_name,
-            newest_created_at,
-        ) in candidates.items()
+        candidate
+        for work_unit_key, (candidate, newest_created_at) in candidates.items()
         if work_unit_key not in newest_attempts
         or newest_attempts[work_unit_key] < newest_created_at
     ]
     if not unattempted:
+        return []
+
+    return await _filter_with_dreams_enabled(
+        db,
+        unattempted,
+        check_allowed_window=check_allowed_window,
+        now=current_time,
+    )
+
+
+async def count_due_dreams(db: AsyncSession) -> int:
+    """Count collections past the threshold, the idle timeout, the min-hours gate, any earlier attempt, and the session's dream setting."""
+    return len(await find_due_dreams(db, check_allowed_window=False))
+
+
+async def enqueue_due_dreams(*, now: datetime | None = None) -> int:
+    """Scan for due collections inside their allowed dream window and enqueue them.
+
+    Recovers dreams whose in-memory ``DreamScheduler`` timers were lost across
+    process restarts. Deduplication against in-progress/pending queue items is
+    enforced inside ``enqueue_dream``.
+    """
+    if not settings.DREAM.ENABLED:
         return 0
 
-    return await _count_with_dreams_enabled(db, unattempted)
+    from src.deriver.enqueue import enqueue_dream
+
+    async with tracked_db("reconciler.due_dreams", read_only=True) as db:
+        due = await find_due_dreams(db, check_allowed_window=True, now=now)
+
+    if not due:
+        return 0
+
+    enqueued = 0
+    for candidate in due:
+        try:
+            await enqueue_dream(
+                candidate.workspace_name,
+                candidate.observer,
+                candidate.observed,
+                candidate.dream_type,
+                session_name=candidate.session_name,
+                trigger_reason="reconciler_due_scan",
+                delay_reason="reconciler_compensation",
+                documents_since_last_dream_at_schedule=candidate.documents_since_last_dream,
+                document_threshold=candidate.document_threshold,
+            )
+            enqueued += 1
+        except Exception:
+            logger.warning(
+                "Failed to compensate-enqueue dream for %s/%s/%s",
+                candidate.workspace_name,
+                candidate.observer,
+                candidate.observed,
+                exc_info=True,
+            )
+    if enqueued:
+        logger.info("Reconciler compensation scan enqueued %d due dream(s)", enqueued)
+    return enqueued
 
 
-async def _count_with_dreams_enabled(
-    db: AsyncSession, candidates: list[tuple[str, str]]
-) -> int:
-    """Drop candidates whose resolved configuration has dreams turned off."""
-    workspace_names = {workspace_name for workspace_name, _ in candidates}
-    session_keys = set(candidates)
+async def _filter_with_dreams_enabled(
+    db: AsyncSession,
+    candidates: list[DueDreamCandidate],
+    *,
+    check_allowed_window: bool = False,
+    now: datetime | None = None,
+) -> list[DueDreamCandidate]:
+    """Drop candidates whose resolved configuration has dreams turned off or are outside their allowed window."""
+    workspace_names = {c.workspace_name for c in candidates}
+    session_names = {c.session_name for c in candidates}
 
     workspaces = {
         workspace.name: workspace
@@ -171,15 +282,13 @@ async def _count_with_dreams_enabled(
     }
 
     sessions: dict[tuple[str, str], models.Session] = {}
-    if session_keys:
+    if session_names:
         session_rows = (
             (
                 await db.execute(
                     select(models.Session).where(
                         models.Session.workspace_name.in_(workspace_names),
-                        models.Session.name.in_(
-                            {session_name for _, session_name in candidates}
-                        ),
+                        models.Session.name.in_(session_names),
                     )
                 )
             )
@@ -190,15 +299,24 @@ async def _count_with_dreams_enabled(
             (session.workspace_name, session.name): session for session in session_rows
         }
 
-    enabled = 0
-    for workspace_name, session_name in candidates:
+    current_time = now or datetime.now(UTC)
+    enabled: list[DueDreamCandidate] = []
+    for candidate in candidates:
+        session = sessions.get((candidate.workspace_name, candidate.session_name))
         configuration = get_configuration(
             None,
-            sessions.get((workspace_name, session_name)),
-            workspaces.get(workspace_name),
+            session,
+            workspaces.get(candidate.workspace_name),
         )
-        if configuration.dream.enabled:
-            enabled += 1
+        if not configuration.dream.enabled:
+            continue
+        if check_allowed_window:
+            window = effective_dream_window(
+                cast(dict[str, Any] | None, session.h_metadata) if session else None
+            )
+            if not _is_in_dream_window(window, current_time):
+                continue
+        enabled.append(candidate)
     return enabled
 
 

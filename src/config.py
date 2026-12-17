@@ -934,6 +934,16 @@ class DeriverSettings(HonchoSettings):
     # Whether to deduplicate documents when creating them
     DEDUPLICATE: bool = True
 
+    # When False (default), skip adding (observed, observed) self-observation
+    # whenever at least one active peer with observe_others=True is observing
+    # the session, eliminating 100% mirror duplication between (user, user) and
+    # (agent, user). Falls back to self-observation if no other observer exists.
+    SELF_OBSERVATION_ENABLED: bool = False
+
+    # Observed peer prefixes to skip during representation enqueue/dream/profile
+    # aggregation as a safeguard against bot self-observation noise.
+    IGNORED_OBSERVED_PREFIXES: list[str] = Field(default_factory=lambda: ["self_"])
+
     LOG_OBSERVATIONS: bool = False
 
     MAX_INPUT_TOKENS: Annotated[int, Field(default=25000, gt=0, le=25000)] = 25000
