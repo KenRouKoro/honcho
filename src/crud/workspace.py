@@ -21,6 +21,9 @@ from src.cache.client import (
     safe_cache_set,
 )
 from src.config import settings
+from src.crud.deriver import queue_ids_locked_in_order
+from src.crud.dream_history import delete_workspace_history
+from src.crud.write_receipt import erase_after_deletion
 from src.exceptions import ConflictException, ResourceNotFoundException
 from src.utils.filter import apply_filter
 from src.utils.types import GetOrCreateResult
@@ -379,47 +382,25 @@ async def delete_workspace(
         or 0
     )
 
-    # order is important here.
-    # delete all active queue sessions referencing this workspace first (using work_unit_key parsing)
-    # then queue items referencing this workspace
-
-    # then embeddings
-    # then documents
-    # then collections
-    # then messages
-
-    # then webhook endpoints
-    # then session_peers
-    # then sessions
-    # then peers
-    # then workspace
-
-    # Delete ActiveQueueSession entries first
-    # Work unit keys have format: {task_type}:{workspace_name}:{...}
-    # Extract workspace_name from position 2 (second component after splitting by ':')
     try:
-        await db.execute(
-            delete(models.ActiveQueueSession).where(
-                func.split_part(models.ActiveQueueSession.work_unit_key, ":", 2)
-                == workspace_name
-            )
-        )
-
-        # Then delete QueueItem entries
-        await db.execute(
-            delete(models.QueueItem).where(
-                models.QueueItem.workspace_name == workspace_name
-            )
-        )
-
-        # Also delete any queue items that reference messages in this workspace
-        # (handles race condition where deriver creates new queue items)
-        message_ids_subquery = select(models.Message.id).where(
+        # Workers also lock queue rows by id before the claim row.
+        message_ids = select(models.Message.id).where(
             models.Message.workspace_name == workspace_name
         )
         await db.execute(
             delete(models.QueueItem).where(
-                models.QueueItem.message_id.in_(message_ids_subquery)
+                models.QueueItem.id.in_(
+                    queue_ids_locked_in_order(
+                        (models.QueueItem.workspace_name == workspace_name)
+                        | models.QueueItem.message_id.in_(message_ids)
+                    )
+                )
+            )
+        )
+        await db.execute(
+            delete(models.ActiveQueueSession).where(
+                func.split_part(models.ActiveQueueSession.work_unit_key, ":", 2)
+                == workspace_name
             )
         )
 
@@ -436,6 +417,14 @@ async def delete_workspace(
                 models.MessageEmbedding.workspace_name == workspace_name
             )
         )
+        # Scope removal locks the membership before its documents. Take
+        # the same locks in that order to avoid a cycle with a running job.
+        await db.execute(
+            delete(models.SessionPeer).where(
+                models.SessionPeer.workspace_name == workspace_name
+            )
+        )
+
         await db.execute(
             delete(models.Document).where(
                 models.Document.workspace_name == workspace_name
@@ -458,20 +447,20 @@ async def delete_workspace(
             )
         )
         await db.execute(
-            delete(models.SessionPeer).where(
-                models.SessionPeer.workspace_name == workspace_name
-            )
+            delete(models.Peer).where(models.Peer.workspace_name == workspace_name)
         )
+        # After the documents and peers: a dream locks the document or peer it
+        # changes before its run. Before the sessions: session deletion takes
+        # its history before its session row.
+        await delete_workspace_history(db, workspace_name)
         await db.execute(
             delete(models.Session).where(
                 models.Session.workspace_name == workspace_name
             )
         )
-        await db.execute(
-            delete(models.Peer).where(models.Peer.workspace_name == workspace_name)
-        )
         await db.delete(honcho_workspace)
         await db.commit()
+        await erase_after_deletion(db, workspace_name)
 
         # Delete vector store namespaces for this workspace
         external_vector_store = get_external_vector_store()

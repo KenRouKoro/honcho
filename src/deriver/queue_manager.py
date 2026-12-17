@@ -4,7 +4,7 @@ import random
 import signal
 import time
 from asyncio import Task
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from logging import getLogger
@@ -26,8 +26,14 @@ from src.cache.client import close_cache, init_cache
 from src.config import settings
 from src.crud.deriver import (
     REPRESENTATION_WORK_UNIT_PREFIX,
+    queue_ids_locked_in_order,
     representation_batch_threshold_clause,
     unclaimed_work_unit_clause,
+)
+from src.crud.write_receipt import (
+    complete_representation_entries,
+    complete_summary_entries,
+    fail_entries,
 )
 from src.dependencies import tracked_db
 from src.deriver.consumer import (
@@ -50,7 +56,8 @@ from src.telemetry import prometheus_metrics
 from src.telemetry.sentry import initialize_sentry
 from src.utils.queue_payload import RETRY_ATTEMPTS_PAYLOAD_KEY
 from src.utils.retryable_errors import is_retryable_error
-from src.utils.work_unit import parse_work_unit_key
+from src.utils.sanitization import escape_unstorable
+from src.utils.work_unit import ParsedWorkUnit, parse_work_unit_key
 from src.webhooks.events import (
     QueueEmptyEvent,
     publish_webhook_event,
@@ -199,7 +206,21 @@ class QueueManager:
     def add_task(self, task: asyncio.Task[None]) -> None:
         """Track a new task"""
         self.active_tasks.add(task)
-        task.add_done_callback(self.active_tasks.discard)
+        task.add_done_callback(self._on_task_done)
+
+    def _on_task_done(self, task: asyncio.Task[None]) -> None:
+        """Retrieve unexpected worker failures as soon as a task finishes."""
+        self.active_tasks.discard(task)
+        if task.cancelled():
+            return
+        error = task.exception()
+        if error is not None:
+            logger.error(
+                "Unhandled queue worker task exception",
+                exc_info=(type(error), error, error.__traceback__),
+            )
+            if settings.SENTRY.ENABLED:
+                sentry_sdk.capture_exception(error)
 
     def track_worker_work_unit(
         self, worker_id: str, work_unit_key: str, aqs_id: str
@@ -636,6 +657,7 @@ class QueueManager:
         Terminal errors mark only the first queue item as errored so we don't
         potentially throw away a batch. This allows us to incrementally attempt
         to process the batch while still maintaining progress in a work unit.
+        If that mark fails, the work unit is released as for a transient error.
 
         Args:
             error: The exception that occurred
@@ -679,6 +701,9 @@ class QueueManager:
                 f"Failed to mark queue items as errored for work unit {work_unit_key}: {mark_error}",
                 exc_info=True,
             )
+            mark_failed = True
+        else:
+            mark_failed = False
 
         logger.error(
             f"Error {context} for work unit {work_unit_key}: {error}",
@@ -686,15 +711,27 @@ class QueueManager:
         )
         if settings.SENTRY.ENABLED:
             sentry_sdk.capture_exception(error)
-        return False
+        # An unmarked item is still the next one in the work unit, so carrying on
+        # would re-run it at once, LLM call included, in a tight loop. Release the
+        # work unit instead and let a later poll re-claim it after the backoff.
+        return mark_failed
 
     async def process_work_unit(self, work_unit_key: str, worker_id: str) -> None:
         """Process all queue items for a specific work unit by routing to the correct handler."""
         logger.debug(f"Starting to process work unit {work_unit_key}")
-        work_unit = parse_work_unit_key(work_unit_key)
-        async with self.semaphore:
-            queue_item_count = 0
-            try:
+        work_unit: ParsedWorkUnit | None = None
+        queue_item_count = 0
+        try:
+            async with self.semaphore:
+                try:
+                    work_unit = parse_work_unit_key(work_unit_key)
+                except ValueError as error:
+                    logger.exception("Invalid work unit key %s", work_unit_key)
+                    if settings.SENTRY.ENABLED:
+                        sentry_sdk.capture_exception(error)
+                    await self._mark_invalid_work_unit_as_errored(work_unit_key, error)
+                    return
+
                 while not self.shutdown_event.is_set():
                     # Get worker ownership info for verification
                     ownership = self.worker_ownership.get(worker_id)
@@ -721,23 +758,15 @@ class QueueManager:
                                 break
 
                             try:
-                                # Extract observers from the payload (handle both old and new format)
-                                payload = items_to_process[0].payload
-                                observers = payload.get("observers")
-                                if observers is None:
-                                    # Legacy format: single observer string
-                                    legacy_observer = payload.get("observer")
-                                    if legacy_observer:
-                                        observers = [legacy_observer]
-                                    else:
-                                        observers = []
+                                # The batch derives for its first row's observers.
+                                observers = _observers_of(items_to_process[0])
 
                                 queue_item_message_ids = [
                                     item.message_id
                                     for item in items_to_process
                                     if item.message_id is not None
                                 ]
-                                await process_representation_batch(
+                                failed_observers = await process_representation_batch(
                                     messages_context,
                                     message_level_configuration,
                                     observers=observers,
@@ -748,7 +777,10 @@ class QueueManager:
                                     batch_max_tokens=batch_result.batch_max_tokens,
                                 )
                                 await self.mark_queue_items_as_processed(
-                                    items_to_process, work_unit_key
+                                    items_to_process,
+                                    work_unit_key,
+                                    observers=observers,
+                                    failed_observers=failed_observers,
                                 )
                                 queue_item_count += len(items_to_process)
                             except Exception as e:
@@ -809,42 +841,46 @@ class QueueManager:
                         )
                         break
 
-            finally:
-                # Remove work unit from active_queue_sessions when done
-                ownership: WorkerOwnership | None = self.worker_ownership.get(worker_id)
+        finally:
+            # Also release ownership on parse failure or cancellation while
+            # waiting for the semaphore. A failed DB cleanup must not leak the
+            # in-memory slot; its claim can be recovered by stale-claim cleanup.
+            try:
+                ownership = self.worker_ownership.get(worker_id)
                 if ownership and ownership.work_unit_key == work_unit_key:
                     removed = await self._cleanup_work_unit(
                         ownership.aqs_id, work_unit_key
                     )
                 else:
                     removed = False
-
+            finally:
                 self.untrack_worker_work_unit(worker_id, work_unit_key)
-                if removed and queue_item_count > 0:
-                    # Only publish webhook if we actually removed an active session
-                    try:
-                        if (
-                            work_unit.task_type in ["representation", "summary"]
-                            and work_unit.workspace_name is not None
-                        ):
-                            logger.debug(
-                                f"Publishing queue.empty event for {work_unit_key} in workspace {work_unit.workspace_name}"
+
+            if removed and queue_item_count > 0 and work_unit is not None:
+                # Only publish webhook if we actually removed an active session
+                try:
+                    if (
+                        work_unit.task_type in ["representation", "summary"]
+                        and work_unit.workspace_name is not None
+                    ):
+                        logger.debug(
+                            f"Publishing queue.empty event for {work_unit_key} in workspace {work_unit.workspace_name}"
+                        )
+                        await publish_webhook_event(
+                            QueueEmptyEvent(
+                                workspace_id=work_unit.workspace_name,
+                                queue_type=work_unit.task_type,
+                                session_id=work_unit.session_name,
+                                observer=work_unit.observer,
+                                observed=work_unit.observed,
                             )
-                            await publish_webhook_event(
-                                QueueEmptyEvent(
-                                    workspace_id=work_unit.workspace_name,
-                                    queue_type=work_unit.task_type,
-                                    session_id=work_unit.session_name,
-                                    observer=work_unit.observer,
-                                    observed=work_unit.observed,
-                                )
-                            )
-                    except Exception:
-                        logger.exception("Error triggering queue_empty webhook")
-                else:
-                    logger.debug(
-                        f"Work unit {work_unit_key} already cleaned up by another worker, skipping webhook"
-                    )
+                        )
+                except Exception:
+                    logger.exception("Error triggering queue_empty webhook")
+            else:
+                logger.debug(
+                    f"Work unit {work_unit_key} already cleaned up by another worker, skipping webhook"
+                )
 
     @sentry_sdk.trace
     async def get_next_queue_item(
@@ -1200,19 +1236,24 @@ class QueueManager:
     async def _clear_work_unit_retry_attempts(self, work_unit_key: str) -> None:
         """Drop the shared attempt count from remaining unprocessed items.
 
-        One statement on purpose: a multi-row ``SELECT ... FOR UPDATE`` here
-        would take locks on ``queue`` in scan order, which is a deadlock partner
-        for any other multi-row writer on the same table. The JSONB ``-``
-        operator does the strip server-side, so no rows are locked ahead of the
-        write and there is no lock order to get wrong.
+        The rows are locked in id order, like every multi-row queue write
+        (``queue_ids_locked_in_order``): session and workspace deletion lock the
+        same rows in id order, and a plain predicate UPDATE would take them in
+        scan order. The JSONB ``-`` operator still does the strip server-side.
         """
         async with tracked_db("clear_work_unit_retry_attempts") as db:
             await db.execute(
                 update(models.QueueItem)
                 .where(
-                    models.QueueItem.work_unit_key == work_unit_key,
-                    models.QueueItem.processed.is_(False),
-                    models.QueueItem.payload.has_key(RETRY_ATTEMPTS_PAYLOAD_KEY),
+                    models.QueueItem.id.in_(
+                        queue_ids_locked_in_order(
+                            models.QueueItem.work_unit_key == work_unit_key,
+                            models.QueueItem.processed.is_(False),
+                            models.QueueItem.payload.has_key(
+                                RETRY_ATTEMPTS_PAYLOAD_KEY
+                            ),
+                        )
+                    )
                 )
                 .values(
                     # literal(..., Text) is required: an untyped bind leaves
@@ -1225,18 +1266,85 @@ class QueueManager:
             )
             await db.commit()
 
-    async def mark_queue_items_as_processed(
-        self, items: list[QueueItem], work_unit_key: str
+    async def _mark_invalid_work_unit_as_errored(
+        self, work_unit_key: str, error: ValueError
     ) -> None:
+        """Quarantine pending rows sharing a key that cannot be parsed.
+
+        Unlike a processing failure, an invalid key makes every item in the
+        work unit unprocessable. Match the raw key without parsing it again.
+        """
+        error_msg = escape_unstorable(f"{error.__class__.__name__}: {error}")[:65535]
+        async with tracked_db("mark_invalid_work_unit_as_errored") as db:
+            await _fail_receipts_of_pending_items(
+                db, work_unit_key, observed=None, error=error_msg
+            )
+            await db.execute(
+                update(models.QueueItem)
+                .where(
+                    models.QueueItem.id.in_(
+                        queue_ids_locked_in_order(
+                            models.QueueItem.work_unit_key == work_unit_key,
+                            models.QueueItem.processed.is_(False),
+                        )
+                    )
+                )
+                .values(processed=True, error=error_msg)
+            )
+            await db.commit()
+
+    async def mark_queue_items_as_processed(
+        self,
+        items: list[QueueItem],
+        work_unit_key: str,
+        *,
+        observers: Sequence[str] = (),
+        failed_observers: Mapping[str, str] | None = None,
+    ) -> None:
+        """Mark items processed, and complete the receipt entries they finish.
+
+        Args:
+            items: The processed queue items
+            work_unit_key: Their work unit
+            observers: For a representation batch, the observers it derived for
+            failed_observers: For a representation batch, the observers whose
+                save failed while another's succeeded, with each error
+        """
         if not items:
             return
         async with tracked_db("process_queue_item_batch") as db:
             work_unit = parse_work_unit_key(work_unit_key)
             item_ids = [item.id for item in items]
+            # Receipts before the queue rows, in the lock order of CLAUDE.md.
+            with_receipt = _receipt_rows(items)
+            if with_receipt:
+                if work_unit.task_type == "representation" and work_unit.observed:
+                    await complete_representation_entries(
+                        db,
+                        observed=work_unit.observed,
+                        observers=observers,
+                        processed=[
+                            (item.receipt_id, item.message_id, _observers_of(item))
+                            for item in items
+                            if item.receipt_id is not None
+                            and item.message_id is not None
+                        ],
+                        failed_observers=failed_observers or {},
+                    )
+                elif work_unit.task_type == "summary":
+                    await complete_summary_entries(db, processed=with_receipt)
+            # Queue rows in id order, then the claim row: the order session and
+            # workspace deletion take them in (crud.delete_queue_items_and_claims).
             await db.execute(
                 update(models.QueueItem)
-                .where(models.QueueItem.id.in_(item_ids))
-                .where(models.QueueItem.work_unit_key == work_unit_key)
+                .where(
+                    models.QueueItem.id.in_(
+                        queue_ids_locked_in_order(
+                            models.QueueItem.id.in_(item_ids),
+                            models.QueueItem.work_unit_key == work_unit_key,
+                        )
+                    )
+                )
                 .values(processed=True)
             )
             await db.execute(
@@ -1264,11 +1372,25 @@ class QueueManager:
         if not item:
             return
         async with tracked_db("mark_queue_item_as_errored") as db:
+            stored_error = escape_unstorable(error)[:65535]
+            # Receipts before the queue row, in the lock order of CLAUDE.md.
+            with_receipt = _receipt_rows([item])
+            if with_receipt:
+                await fail_entries(
+                    db,
+                    task_type=item.task_type,
+                    errored=with_receipt,
+                    observed=_observed_peer(work_unit_key),
+                    error=stored_error,
+                )
             await db.execute(
                 update(models.QueueItem)
                 .where(models.QueueItem.id == item.id)
                 .where(models.QueueItem.work_unit_key == work_unit_key)
-                .values(processed=True, error=error[:65535])  # Truncate to TEXT limit
+                # Escaped before truncating: an exception message can echo a NUL
+                # or lone surrogate from its input, and Postgres would reject the
+                # UPDATE, leaving the item unprocessed and claimable forever.
+                .values(processed=True, error=stored_error)
             )
             await db.execute(
                 update(models.ActiveQueueSession)
@@ -1296,6 +1418,65 @@ class QueueManager:
             )
             await db.commit()
             return result.rowcount > 0
+
+
+def _observed_peer(work_unit_key: str) -> str | None:
+    """The observed peer a work unit key names; None when the key doesn't parse."""
+    try:
+        return parse_work_unit_key(work_unit_key).observed
+    except ValueError:
+        return None
+
+
+def _observers_of(item: QueueItem) -> list[str]:
+    """The observers a representation row asks for, in either payload format."""
+    payload = item.payload or {}
+    observers = payload.get("observers")
+    if observers is not None:
+        return list(observers)
+    legacy = payload.get("observer")
+    return [legacy] if legacy else []
+
+
+def _receipt_rows(items: Sequence[QueueItem]) -> list[tuple[str, int]]:
+    """(receipt id, message id) of each item a write receipt waits on."""
+    return [
+        (item.receipt_id, item.message_id)
+        for item in items
+        if item.receipt_id is not None and item.message_id is not None
+    ]
+
+
+async def _fail_receipts_of_pending_items(
+    db: AsyncSession, work_unit_key: str, *, observed: str | None, error: str
+) -> None:
+    """Fail the receipt entries of a work unit's pending items, which are about
+    to be marked errored together."""
+    rows = (
+        await db.execute(
+            select(
+                models.QueueItem.task_type,
+                models.QueueItem.receipt_id,
+                models.QueueItem.message_id,
+            ).where(
+                models.QueueItem.work_unit_key == work_unit_key,
+                models.QueueItem.processed.is_(False),
+                models.QueueItem.receipt_id.is_not(None),
+                models.QueueItem.message_id.is_not(None),
+            )
+        )
+    ).all()
+    groups: dict[str, list[tuple[str, int]]] = {}
+    for task_type, receipt_id, message_id in rows:
+        groups.setdefault(task_type, []).append((receipt_id, message_id))
+    for task_type, errored in sorted(groups.items()):
+        await fail_entries(
+            db,
+            task_type=task_type,
+            errored=errored,
+            observed=observed,
+            error=error,
+        )
 
 
 async def main():

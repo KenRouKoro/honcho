@@ -34,6 +34,7 @@ from .runtime import (
 )
 from .tool_loop import execute_tool_loop
 from .types import (
+    BudgetLine,
     HonchoLLMCallResponse,
     HonchoLLMCallStreamChunk,
     IterationCallback,
@@ -62,12 +63,15 @@ async def honcho_llm_call(
     thinking_budget_tokens: int | None = None,
     enable_retry: bool = True,
     retry_attempts: int = 3,
+    validate_response: Callable[[HonchoLLMCallResponse[Any]], None] | None = None,
     stream: Literal[False] = False,
     stream_final_only: bool = False,
     tools: list[dict[str, Any]] | None = None,
     tool_choice: str | dict[str, Any] | None = None,
     tool_executor: Callable[[str, dict[str, Any]], Any] | None = None,
     max_tool_iterations: int = 10,
+    budget_line: BudgetLine | None = None,
+    final_call_tools: list[dict[str, Any]] | None = None,
     messages: list[dict[str, Any]] | None = None,
     max_input_tokens: int | None = None,
     trace_name: str | None = None,
@@ -91,12 +95,15 @@ async def honcho_llm_call(
     thinking_budget_tokens: int | None = None,
     enable_retry: bool = True,
     retry_attempts: int = 3,
+    validate_response: Callable[[HonchoLLMCallResponse[Any]], None] | None = None,
     stream: Literal[False] = False,
     stream_final_only: bool = False,
     tools: list[dict[str, Any]] | None = None,
     tool_choice: str | dict[str, Any] | None = None,
     tool_executor: Callable[[str, dict[str, Any]], Any] | None = None,
     max_tool_iterations: int = 10,
+    budget_line: BudgetLine | None = None,
+    final_call_tools: list[dict[str, Any]] | None = None,
     messages: list[dict[str, Any]] | None = None,
     max_input_tokens: int | None = None,
     trace_name: str | None = None,
@@ -120,12 +127,15 @@ async def honcho_llm_call(
     thinking_budget_tokens: int | None = None,
     enable_retry: bool = True,
     retry_attempts: int = 3,
+    validate_response: Callable[[HonchoLLMCallResponse[Any]], None] | None = None,
     stream: Literal[True] = ...,
     stream_final_only: bool = False,
     tools: list[dict[str, Any]] | None = None,
     tool_choice: str | dict[str, Any] | None = None,
     tool_executor: Callable[[str, dict[str, Any]], Any] | None = None,
     max_tool_iterations: int = 10,
+    budget_line: BudgetLine | None = None,
+    final_call_tools: list[dict[str, Any]] | None = None,
     messages: list[dict[str, Any]] | None = None,
     max_input_tokens: int | None = None,
     trace_name: str | None = None,
@@ -148,12 +158,15 @@ async def honcho_llm_call(
     thinking_budget_tokens: int | None = None,
     enable_retry: bool = True,
     retry_attempts: int = 3,
+    validate_response: Callable[[HonchoLLMCallResponse[Any]], None] | None = None,
     stream: bool = False,
     stream_final_only: bool = False,
     tools: list[dict[str, Any]] | None = None,
     tool_choice: str | dict[str, Any] | None = None,
     tool_executor: Callable[[str, dict[str, Any]], Any] | None = None,
     max_tool_iterations: int = 10,
+    budget_line: BudgetLine | None = None,
+    final_call_tools: list[dict[str, Any]] | None = None,
     messages: list[dict[str, Any]] | None = None,
     max_input_tokens: int | None = None,
     trace_name: str | None = None,
@@ -168,6 +181,13 @@ async def honcho_llm_call(
 
     Backup provider/model (if configured on the primary ModelConfig's
     `fallback`) is used on the final retry attempt, which is 3 by default.
+
+    `validate_response` runs on each attempt's response inside the retried
+    call, so raising from it consumes an attempt exactly like a provider error:
+    it is retried and reaches the fallback on the final attempt (with
+    `enable_retry=False`, the first raise propagates). It sees the response
+    before call-level fields such as `hit_input_token_cap` are set. Tool-less,
+    non-streaming calls only.
 
     Raises:
         ValidationException: If streaming and tool calling are combined
@@ -187,6 +207,11 @@ async def honcho_llm_call(
             "Streaming is not supported with tool calling. "
             + "Set stream=False when using tools, or use stream_final_only=True "
             + "to stream only the final response after tool calls."
+        )
+
+    if validate_response is not None and (stream or (tools and tool_executor)):
+        raise ValidationException(
+            "validate_response is only supported on tool-less, non-streaming calls"
         )
 
     # tenacity uses 1-indexed attempts.
@@ -233,7 +258,7 @@ async def honcho_llm_call(
                 plan=plan,
                 telemetry=telemetry,
             )
-        return await honcho_llm_call_inner(
+        response = await honcho_llm_call_inner(
             plan.provider,
             plan.model,
             prompt,
@@ -253,6 +278,9 @@ async def honcho_llm_call(
             plan=plan,
             telemetry=telemetry,
         )
+        if validate_response is not None:
+            validate_response(response)
+        return response
 
     decorated = _call_with_provider_selection
 
@@ -281,6 +309,7 @@ async def honcho_llm_call(
             stop=stop_after_attempt(retry_attempts),
             wait=wait_exponential(multiplier=1, min=4, max=10),
             before_sleep=before_retry_callback,
+            reraise=True,
         )(decorated)
 
     def _trace_thinking_budget() -> int | None:
@@ -364,7 +393,7 @@ async def honcho_llm_call(
                         telemetry=telemetry,
                         messages=captured_messages,
                     )
-                return await honcho_llm_call_inner(
+                response = await honcho_llm_call_inner(
                     plan.provider,
                     plan.model,
                     prompt,
@@ -385,6 +414,9 @@ async def honcho_llm_call(
                     telemetry=telemetry,
                     messages=captured_messages,
                 )
+                if validate_response is not None:
+                    validate_response(response)
+                return response
 
             wrapped = _toolless_call
             if sentry_track_name:
@@ -394,6 +426,7 @@ async def honcho_llm_call(
                     stop=stop_after_attempt(retry_attempts),
                     wait=wait_exponential(multiplier=1, min=4, max=10),
                     before_sleep=before_retry_callback,
+                    reraise=True,
                 )(wrapped)
             result: (
                 HonchoLLMCallResponse[Any]
@@ -450,6 +483,8 @@ async def honcho_llm_call(
             tool_choice=tool_choice,
             tool_executor=tool_executor,
             max_tool_iterations=max_tool_iterations,
+            budget_line=budget_line,
+            final_call_tools=final_call_tools,
             response_model=response_model,
             json_mode=json_mode,
             temperature=temperature,

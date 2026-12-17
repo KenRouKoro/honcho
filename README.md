@@ -13,6 +13,39 @@
 > It is **not** affiliated with, endorsed by, or supported by Plastic Labs. The badges, documentation links and managed-service references below describe the *original* project, not this fork.
 > Attribution, the list of changes and licensing: [NOTICE](./NOTICE). Source of this fork: <https://github.com/KenRouKoro/honcho>.
 
+## Running the FoxBot fork
+
+Back up the database before upgrading. From the server directory, run
+`uv run --no-sync python -m alembic upgrade head` before restarting the service.
+This release advances the fork from `c8b2f4a1d9e3` to `920fda077c7e`.
+The reconciler moves legacy conclusion links in batches. Older conclusions
+without message citations remain uncited.
+
+The following endpoints are relative to `/v3/workspaces/{workspace_id}`.
+
+- Follow `source_ids` and `source_message_ids` from `GET /conclusions/{conclusion_id}`.
+  Use `POST /dreams/list` and `GET /dreams/{run_id}` to inspect committed
+  changes, including removals and peer card revisions.
+- Automatic dreams search messages across eligible source sessions and carry
+  bounded notes and a cursor between runs. A manual dream with a `session_id`
+  restricts message search to that session.
+- Peer cards support incremental edits. To rebuild without the old card,
+  send `{"observer":"agent","observed":"peer","dream_type":"card_refresh","rebuild":true}`
+  to `POST /schedule_dream`. Replace both example peer IDs. A rebuild uses
+  eligible summaries as leads and current conclusions as evidence.
+- Each batch of messages commits with its background work and a shared
+  `receipt_id`. Poll `GET /sessions/{session_id}/receipts/{receipt_id}`
+  for per-observer and per-summary results. An applied receipt can precede
+  vector indexing. Never resend a batch solely because a receipt is missing.
+
+Receipts default to six days of retention. Dream history is enabled by default
+with no time limit and may include personal details from removed conclusions
+and earlier cards. Set `dream.HISTORY_RETENTION_DAYS` to prune older runs
+while keeping provenance for surviving conclusions. See [configuration
+examples](./config.toml.example) for these settings and the model input budgets.
+
+## Upstream overview
+
 ![Static Badge](https://img.shields.io/badge/Server-3.1.1-blue)
 [![PyPI version](https://img.shields.io/pypi/v/honcho-ai.svg)](https://pypi.org/project/honcho-ai/)
 [![NPM version](https://img.shields.io/npm/v/@honcho-ai/sdk.svg)](https://npmjs.org/package/@honcho-ai/sdk)

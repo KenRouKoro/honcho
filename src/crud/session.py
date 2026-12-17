@@ -17,6 +17,7 @@ from sqlalchemy import (
     func,
     insert,
     select,
+    text,
     update,
 )
 from sqlalchemy.dialects.postgresql import insert as pg_insert
@@ -35,6 +36,9 @@ from src.cache.client import (
     safe_cache_set,
 )
 from src.config import settings
+from src.crud.deriver import queue_ids_locked_in_order
+from src.crud.dream_history import delete_session_history
+from src.crud.write_receipt import erase_after_deletion
 from src.exceptions import (
     ConflictException,
     ObserverException,
@@ -194,6 +198,7 @@ async def get_or_create_session(
     workspace_name: str,
     *,
     _retry: bool = False,
+    defer_commit: bool = False,
 ) -> GetOrCreateResult[models.Session]:
     """
     Get an active session in a workspace or create it if it does not exist.
@@ -209,6 +214,7 @@ async def get_or_create_session(
         session: Session creation payload, including optional metadata,
             configuration, and session-peer configuration
         workspace_name: Name of the workspace
+        defer_commit: Let the caller commit and invoke result.post_commit().
         _retry: Whether to retry after a concurrent create conflict
 
     Returns:
@@ -283,7 +289,9 @@ async def get_or_create_session(
                 raise ConflictException(
                     f"Unable to create or get session: {session.name}"
                 ) from None
-            return await get_or_create_session(db, session, workspace_name, _retry=True)
+            return await get_or_create_session(
+                db, session, workspace_name, _retry=True, defer_commit=defer_commit
+            )
     else:
         # Update existing session with metadata and feature flags if provided
         if (
@@ -305,6 +313,7 @@ async def get_or_create_session(
     if session.peer_names:
         peers_result = await get_or_create_peers(
             db,
+            workspace_ensured=True,
             workspace_name=workspace_name,
             peers=[
                 schemas.PeerSpec(name=peer_name) for peer_name in session.peer_names
@@ -343,62 +352,66 @@ async def get_or_create_session(
             fetch_after_upsert=False,
         )
 
-    await db.commit()
+    async def after_commit() -> None:
+        # Run deferred cache operations from workspace/peer creation
+        if ws_result is not None:
+            await ws_result.post_commit()
+        if peers_result is not None:
+            await peers_result.post_commit()
+        if scopes_result is not None:
+            await scopes_result.post_commit()
 
-    # Run deferred cache operations from workspace/peer creation
-    if ws_result is not None:
-        await ws_result.post_commit()
-    if peers_result is not None:
-        await peers_result.post_commit()
-    if scopes_result is not None:
-        await scopes_result.post_commit()
-
-    # Backfill (DEV-1999): a pre-existing session added to scopes at
-    # create-or-get time may already have messages; those need a
-    # backfill-by-copy task per scope. Fresh sessions need nothing.
-    if session.scopes:
-        has_messages = await db.scalar(
-            select(
-                exists(
-                    select(models.Message.id)
-                    .where(models.Message.workspace_name == workspace_name)
-                    .where(models.Message.session_name == session.name)
+        # Backfill (DEV-1999): a pre-existing session added to scopes at
+        # create-or-get time may already have messages; those need a
+        # backfill-by-copy task per scope. Fresh sessions need nothing.
+        if session.scopes:
+            has_messages = await db.scalar(
+                select(
+                    exists(
+                        select(models.Message.id)
+                        .where(models.Message.workspace_name == workspace_name)
+                        .where(models.Message.session_name == session.name)
+                    )
                 )
             )
-        )
-        if has_messages:
-            # Imported lazily: src.deriver.enqueue imports crud at module level.
-            from src.deriver.enqueue import enqueue_scope_backfill
+            if has_messages:
+                # Imported lazily: src.deriver.enqueue imports crud at module level.
+                from src.deriver.enqueue import enqueue_scope_backfill
 
-            for scope_name in session.scopes:
-                await enqueue_scope_backfill(
-                    workspace_name,
-                    scope_peer=scope_peer_name(scope_name),
-                    session_name=session.name,
-                )
+                for scope_name in session.scopes:
+                    await enqueue_scope_backfill(
+                        workspace_name,
+                        scope_peer=scope_peer_name(scope_name),
+                        session_name=session.name,
+                    )
 
-    # Only update cache if session data changed or was newly created
-    if needs_cache_update:
-        cache_key = session_cache_key(workspace_name, session.name)
-        await safe_cache_set(
-            cache_key,
-            {
-                "id": honcho_session.id,
-                "name": honcho_session.name,
-                "workspace_name": honcho_session.workspace_name,
-                "is_active": honcho_session.is_active,
-                "h_metadata": honcho_session.h_metadata,
-                "internal_metadata": honcho_session.internal_metadata,
-                "configuration": honcho_session.configuration,
-                "created_at": honcho_session.created_at,
-            },
-            expire=settings.CACHE.DEFAULT_TTL_SECONDS,
-        )
-        logger.debug(
-            "Session %s cache updated in workspace %s", session.name, workspace_name
-        )
+        # Only update cache if session data changed or was newly created
+        if needs_cache_update:
+            cache_key = session_cache_key(workspace_name, session.name)
+            await safe_cache_set(
+                cache_key,
+                {
+                    "id": honcho_session.id,
+                    "name": honcho_session.name,
+                    "workspace_name": honcho_session.workspace_name,
+                    "is_active": honcho_session.is_active,
+                    "h_metadata": honcho_session.h_metadata,
+                    "internal_metadata": honcho_session.internal_metadata,
+                    "configuration": honcho_session.configuration,
+                    "created_at": honcho_session.created_at,
+                },
+                expire=settings.CACHE.DEFAULT_TTL_SECONDS,
+            )
+            logger.debug(
+                "Session %s cache updated in workspace %s", session.name, workspace_name
+            )
 
-    return GetOrCreateResult(honcho_session, created=created)
+    result = GetOrCreateResult(honcho_session, created=created, on_commit=after_commit)
+    if not defer_commit:
+        await db.commit()
+        await result.post_commit()
+        result.on_commit = None
+    return result
 
 
 async def get_session(
@@ -562,6 +575,7 @@ async def delete_session(
     - Queue items
     - Message embeddings (batched)
     - Documents (theory-of-mind data, batched)
+    - Representation History copies of the session's removed conclusions
     - Messages (batched)
     - Session peer associations
     - The session itself
@@ -577,6 +591,13 @@ async def delete_session(
     Raises:
         ResourceNotFoundException: If the session does not exist
     """
+    # Serialize deletion with writers before reading queue rows or membership.
+    await db.execute(
+        text(
+            "SELECT pg_advisory_xact_lock(hashtext(:workspace_name), hashtext(:session_name))"
+        ),
+        {"workspace_name": workspace_name, "session_name": session_name},
+    )
     honcho_session = await get_session(
         db, session_name, workspace_name, include_inactive=True
     )
@@ -584,6 +605,16 @@ async def delete_session(
     # Perform cascading deletes in order
     # Order is important to avoid foreign key constraint violations
     try:
+        await db.execute(
+            delete(models.QueueItem).where(
+                models.QueueItem.id.in_(
+                    queue_ids_locked_in_order(
+                        models.QueueItem.session_id == honcho_session.id
+                    )
+                )
+            )
+        )
+
         # Delete ActiveQueueSession entries
         # Work unit keys have format: {task_type}:{workspace_name}:{session_name}:{...}
         await db.execute(
@@ -594,13 +625,6 @@ async def delete_session(
                     func.split_part(models.ActiveQueueSession.work_unit_key, ":", 3)
                     == session_name,
                 )
-            )
-        )
-
-        # Delete QueueItem entries
-        await db.execute(
-            delete(models.QueueItem).where(
-                models.QueueItem.session_id == honcho_session.id
             )
         )
 
@@ -653,6 +677,15 @@ async def delete_session(
                 models.MessageEmbedding.workspace_name == workspace_name,
             ],
             batch_size=5000,
+        )
+
+        # Scope removal locks the membership before its documents. Take
+        # the same locks in that order to avoid a cycle with a running job.
+        await db.execute(
+            delete(models.SessionPeer).where(
+                models.SessionPeer.session_name == session_name,
+                models.SessionPeer.workspace_name == workspace_name,
+            )
         )
 
         # Delete document vectors from vector store before deleting DB records
@@ -717,18 +750,19 @@ async def delete_session(
             batch_size=5000,
         )
 
-        # Delete SessionPeer associations
-        await db.execute(
-            delete(models.SessionPeer).where(
-                models.SessionPeer.session_name == session_name,
-                models.SessionPeer.workspace_name == workspace_name,
-            )
-        )
+        # Representation History copies of conclusions this session produced
+        # go with the conclusions themselves. After the documents: a dream that
+        # was removing one of them holds its row until it commits the copy, so
+        # the document delete above waits for that commit and this one sees it.
+        # After the messages and before the session row, the order workspace
+        # deletion takes them in.
+        await delete_session_history(db, workspace_name, session_name)
 
         # Finally, delete the session itself
         await db.delete(honcho_session)
         await db.commit()
 
+        await erase_after_deletion(db, workspace_name, [honcho_session.id])
         # Invalidate session cache
         await safe_cache_delete(session_cache_key(workspace_name, session_name))
 

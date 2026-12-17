@@ -77,26 +77,7 @@ async def enqueue(payload: list[dict[str, Any]]) -> None:
         payload: List of message payload dictionaries
     """
 
-    # Cancel any pending dreams for affected collections since user is active again.
-    # This cancels dreams for all collections where observed=peer_name, which covers
-    # both self-observation and peer-to-peer observation cases.
-    dream_scheduler = get_dream_scheduler()
-    if dream_scheduler and payload:
-        cancelled_dreams: set[str] = set()
-        for message in payload:
-            workspace_name = message.get("workspace_name")
-            peer_name = message.get("peer_name")
-            if workspace_name and peer_name:
-                cancelled = await dream_scheduler.cancel_dreams_for_observed(
-                    workspace_name, peer_name
-                )
-                cancelled_dreams.update(cancelled)
-
-        if cancelled_dreams:
-            logger.info(
-                f"Cancelled {len(cancelled_dreams)} pending dreams due to new activity"
-            )
-
+    await cancel_dreams_for_activity(payload)
     async with tracked_db("message_enqueue") as db_session:
         try:
             # Determine if batch or single processing
@@ -125,11 +106,61 @@ async def enqueue(payload: list[dict[str, Any]]) -> None:
                 sentry_sdk.capture_exception(e)
 
 
+async def cancel_dreams_for_activity(payload: list[dict[str, Any]]) -> None:
+    # Cancel any pending dreams for affected collections since user is active again.
+    # This cancels dreams for all collections where observed=peer_name, which covers
+    # both self-observation and peer-to-peer observation cases.
+    dream_scheduler = get_dream_scheduler()
+    if dream_scheduler and payload:
+        cancelled_dreams: set[str] = set()
+        for message in payload:
+            workspace_name = message.get("workspace_name")
+            peer_name = message.get("peer_name")
+            if workspace_name and peer_name:
+                cancelled = await dream_scheduler.cancel_dreams_for_observed(
+                    workspace_name, peer_name
+                )
+                cancelled_dreams.update(cancelled)
+
+        if cancelled_dreams:
+            logger.info(
+                f"Cancelled {len(cancelled_dreams)} pending dreams due to new activity"
+            )
+
+
+async def insert_queue_records_in_transaction(
+    db: AsyncSession, records: list[dict[str, Any]]
+) -> None:
+    if records:
+        await db.execute(insert(QueueItem), records)
+
+
+async def stage_enqueue(
+    db: AsyncSession, payload: list[dict[str, Any]], *, session: models.Session
+) -> str:
+    """Stage the receipt and all derived work before committing the messages."""
+    from src.crud.write_receipt import stage_write_receipt
+
+    records = await handle_session(
+        db, payload, session.workspace_name, session.name, session=session
+    )
+    receipt_id = await stage_write_receipt(
+        db,
+        workspace_name=session.workspace_name,
+        session_id=session.id,
+        queue_records=records,
+    )
+    await insert_queue_records_in_transaction(db, records)
+    return receipt_id
+
+
 async def handle_session(
     db_session: AsyncSession,
     payload: list[dict[str, Any]],
     workspace_name: str,
     session_name: str,
+    *,
+    session: models.Session | None = None,
 ) -> list[dict[str, Any]]:
     """
     Handle enqueueing for normal session cases, creating appropriate queue items based on configurations.
@@ -143,16 +174,25 @@ async def handle_session(
     Returns:
         List of queue records to insert
     """
-    session = (
-        await crud.get_or_create_session(
-            db_session,
-            session=schemas.SessionCreate(name=session_name),
-            workspace_name=workspace_name,
-        )
-    ).resource
+    if session is None:
+        session = (
+            await crud.get_or_create_session(
+                db_session,
+                session=schemas.SessionCreate(name=session_name),
+                workspace_name=workspace_name,
+            )
+        ).resource
 
-    # Fetch workspace for configuration resolution
-    workspace = await crud.get_workspace(db_session, workspace_name=workspace_name)
+        # Fetch workspace for configuration resolution
+        workspace = await crud.get_workspace(db_session, workspace_name=workspace_name)
+
+    else:
+        # Read the caller's uncommitted workspace without populating a shared cache.
+        workspace = (
+            await db_session.scalars(
+                select(models.Workspace).where(models.Workspace.name == workspace_name)
+            )
+        ).one()
 
     # Resolve summary configuration with hierarchical fallback
     session_level_configuration = get_configuration(None, session, workspace)
@@ -392,7 +432,9 @@ async def generate_queue_records(
         return records
 
     if is_ignored_observed(observed):
-        logger.debug("Skipping representation enqueue for ignored observed %s", observed)
+        logger.debug(
+            "Skipping representation enqueue for ignored observed %s", observed
+        )
         return records
 
     if is_low_value_for_deriver(str(message.get("content") or "")):
@@ -463,6 +505,7 @@ def create_dream_record(
     observed: str,
     dream_type: schemas.DreamType,
     session_name: str | None = None,
+    session_scoped: bool = True,
     trigger_reason: str | None = None,
     delay_reason: str | None = None,
     documents_since_last_dream_at_schedule: int | None = None,
@@ -477,7 +520,8 @@ def create_dream_record(
         observer: Name of the observer peer
         observed: Name of the observed peer
         dream_type: Type of dream to execute
-        session_name: Name of the session to scope the dream to if specified
+        session_name: The session whose configuration the dream runs under
+        session_scoped: Whether message search stays in `session_name`
         trigger_reason: what tripped the schedule
         delay_reason: what governed when it fires
         documents_since_last_dream_at_schedule: count snapshot at schedule time
@@ -492,6 +536,7 @@ def create_dream_record(
         observer=observer,
         observed=observed,
         session_name=session_name,
+        session_scoped=session_scoped,
         trigger_reason=trigger_reason,
         delay_reason=delay_reason,
         documents_since_last_dream_at_schedule=documents_since_last_dream_at_schedule,
@@ -515,6 +560,7 @@ async def enqueue_dream(
     observed: str,
     dream_type: schemas.DreamType,
     session_name: str | None = None,
+    session_scoped: bool = True,
     trigger_reason: str | None = None,
     delay_reason: str | None = None,
     documents_since_last_dream_at_schedule: int | None = None,
@@ -537,7 +583,10 @@ async def enqueue_dream(
         observer: Name of the observer peer
         observed: Name of the observed peer
         dream_type: Type of dream to execute
-        session_name: Name of the session to scope the dream to if specified
+        session_name: The session whose configuration the dream runs under
+        session_scoped: Whether message search stays in `session_name`. A
+            dream asked for one session does; the schedulers, which take the
+            newest session only for configuration, pass False
         rebuild: card_refresh only — rebuild the card without the prior card
     """
     async with tracked_db("dream_enqueue") as db_session:
@@ -564,6 +613,7 @@ async def enqueue_dream(
                 observed=observed,
                 dream_type=dream_type,
                 session_name=session_name,
+                session_scoped=session_scoped,
                 trigger_reason=trigger_reason,
                 delay_reason=delay_reason,
                 documents_since_last_dream_at_schedule=documents_since_last_dream_at_schedule,

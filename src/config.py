@@ -918,6 +918,12 @@ class DeriverSettings(HonchoSettings):
     QUEUE_ERROR_RETENTION_SECONDS: Annotated[
         int, Field(default=30 * 24 * 3600, gt=0)
     ] = 30 * 24 * 3600  # 30 days default
+    # How long a message write's receipt and its outcomes are kept, from the write.
+    # With the reconciler's 12-hour cleanup pass, the 6-day default deletes a
+    # receipt within 7 days of its write.
+    RECEIPT_RETENTION_SECONDS: Annotated[int, Field(default=6 * 24 * 3600, gt=0)] = (
+        6 * 24 * 3600
+    )  # 6 days default
 
     @staticmethod
     def _MODEL_CONFIG_DEFAULT() -> ConfiguredModelSettings:
@@ -1226,8 +1232,48 @@ class SummarySettings(HonchoSettings):
             )
         return data  # pyright: ignore[reportUnknownVariableType]
 
-    MAX_TOKENS_SHORT: Annotated[int, Field(default=1000, gt=0, le=10_000)] = 1000
-    MAX_TOKENS_LONG: Annotated[int, Field(default=4000, gt=0, le=20_000)] = 4000
+    # Per-call output caps. The prompt asks for a fraction of these as a soft
+    # target (SUMMARY_TARGET_RATIO in src/utils/summarizer.py), leaving the rest
+    # as headroom so a summary can finish instead of truncating.
+    MAX_TOKENS_SHORT: Annotated[int, Field(default=1500, gt=0, le=10_000)] = 1500
+    MAX_TOKENS_LONG: Annotated[int, Field(default=6000, gt=0, le=20_000)] = 6000
+
+    # Input budget for one summary call: prompt, previous summary and messages.
+    # The message window is chosen by count, so long messages can outgrow the
+    # model's context window; the oldest messages in the window are dropped to
+    # fit. A fixed budget, like DIALECTIC_MAX_INPUT_TOKENS, kept well under the
+    # context windows of the configured model and its fallback.
+    MAX_INPUT_TOKENS: Annotated[int, Field(default=100_000, gt=0, le=200_000)] = 100_000
+
+    @model_validator(mode="after")
+    def _validate_caps_within_model_ceiling(self) -> "SummarySettings":
+        """Keep MODEL_CONFIG.max_output_tokens a ceiling over both summary caps."""
+        ceiling = self.MODEL_CONFIG.max_output_tokens
+        if ceiling is None:
+            return self
+        for name in ("MAX_TOKENS_SHORT", "MAX_TOKENS_LONG"):
+            if getattr(self, name) > ceiling:
+                raise ValueError(
+                    f"summary.{name} must not exceed "
+                    + "summary.MODEL_CONFIG.max_output_tokens"
+                )
+        return self
+
+    @model_validator(mode="after")
+    def _validate_input_budget_fits_previous_summary(self) -> "SummarySettings":
+        """Leave room for messages after the largest possible previous summary.
+
+        A previous summary is sent in full and can be as long as its cap, which
+        may be either one. Requiring twice the larger cap leaves at least that
+        much again for the prompt and messages.
+        """
+        minimum_budget = 2 * max(self.MAX_TOKENS_SHORT, self.MAX_TOKENS_LONG)
+        if minimum_budget > self.MAX_INPUT_TOKENS:
+            raise ValueError(
+                "summary.MAX_INPUT_TOKENS must be at least twice the larger of "
+                + "summary.MAX_TOKENS_SHORT and summary.MAX_TOKENS_LONG"
+            )
+        return self
 
 
 class ProfileSettings(HonchoSettings):
@@ -1561,7 +1607,37 @@ class DreamSettings(HonchoSettings):
     SESSION_WINDOW_METADATA_KEY: str = "dream_window"
 
     # Agent iteration limit - increased for extended reasoning workflow
+    # Card-refresh dreams only; capped further by the specialist's own ceiling.
+    # Deduction and induction use the per-specialist limits below.
     MAX_TOOL_ITERATIONS: Annotated[int, Field(default=20, gt=0, le=50)] = 20
+    DEDUCTION_MAX_TOOL_ITERATIONS: Annotated[int, Field(default=12, ge=1, le=50)] = 12
+    INDUCTION_MAX_TOOL_ITERATIONS: Annotated[int, Field(default=10, ge=1, le=50)] = 10
+    # Cap on the since-last-dream work list in the brief. A larger backlog is
+    # worked through over consecutive dreams.
+    BRIEF_MAX_NEW_CONCLUSIONS: Annotated[int, Field(default=50, ge=1, le=500)] = 50
+    # Token cap on the same list: conclusions created through the API can be
+    # long. At least one is always shown, so one huge conclusion can't stall it.
+    BRIEF_MAX_NEW_CONCLUSION_TOKENS: Annotated[
+        int, Field(default=8000, ge=500, le=100_000)
+    ] = 8000
+    # Cap on the working notes carried between dreams. Split evenly between
+    # deduction's and induction's own entries.
+    NOTES_MAX_TOKENS: Annotated[int, Field(default=3000, ge=100, le=20_000)] = 3000
+    # Iterations reserved for writes at the end of a pass. Unset means 15% of
+    # the specialist's limit, rounded, with a minimum of one, and at most one
+    # less than the limit.
+    WRITE_WINDOW_ITERATIONS: Annotated[int | None, Field(default=None, ge=1, le=50)] = (
+        None
+    )
+    # Representation History: each dream's created and removed conclusions and
+    # peer-card changes, readable through the dreams API. Kept until deleted
+    # with their session, workspace or conclusion. With a retention window set,
+    # the reconciler prunes a run past it to the created conclusions that still
+    # exist, and deletes it once none do.
+    HISTORY_ENABLED: bool = True
+    HISTORY_RETENTION_DAYS: Annotated[
+        int | None, Field(default=None, ge=1, le=3650)
+    ] = None
 
     # Token limit for get_recent_history tool within the agent
     HISTORY_TOKEN_LIMIT: Annotated[int, Field(default=16_384, gt=0, le=200_000)] = (

@@ -71,6 +71,10 @@ async def list_conclusions(
 ):
     """
     List Conclusions using optional filters, ordered by recency unless `reverse` is true. Results are paginated.
+
+    Conclusions whose observer is a scope are left out, as scope peers are
+    from the peer list, including when `filters` names a scope as the observer.
+
     """
     filters = None
     if options and hasattr(options, "filters"):
@@ -134,6 +138,26 @@ async def query_conclusions(
     return [schemas.Conclusion.model_validate(doc) for doc in documents]
 
 
+@router.get(
+    "/{conclusion_id}",
+    response_model=schemas.Conclusion,
+)
+async def get_conclusion(
+    workspace_id: str = Path(...),
+    conclusion_id: str = Path(...),
+    db: AsyncSession = read_db,
+) -> schemas.Conclusion:
+    """Get a single Conclusion by ID."""
+    documents = await crud.get_documents_by_ids(
+        db,
+        workspace_name=workspace_id,
+        document_ids=[conclusion_id],
+    )
+    if not documents:
+        raise ResourceNotFoundException("Conclusion not found")
+    return schemas.Conclusion.model_validate(documents[0])
+
+
 @router.delete(
     "/{conclusion_id}",
     status_code=204,
@@ -147,7 +171,9 @@ async def delete_conclusion(
     """
     Delete a single Conclusion by ID.
 
-    This action cannot be undone.
+    Also deletes any copy Representation History kept of it, so it reads as
+    `unavailable` in every dream that references it. A conclusion a dream has
+    already removed can be deleted this way too. This action cannot be undone.
     """
     try:
         await crud.delete_document_by_id(

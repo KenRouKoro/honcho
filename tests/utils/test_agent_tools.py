@@ -1,6 +1,8 @@
 """Tests for agent tools in src/utils/agent_tools.py"""
 
 import asyncio
+import dataclasses
+import json
 from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -13,6 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from src import crud, models, schemas
 from src.config import settings
+from src.crud.dream_history import DreamHistoryTarget
 from src.utils.agent_tools import (
     MAX_PEER_CARD_ENTRY_LENGTH,
     MAX_PEER_CARD_FACTS,
@@ -22,12 +25,16 @@ from src.utils.agent_tools import (
     _bounded_int,  # pyright: ignore[reportPrivateUsage]
     _handle_create_observations,  # pyright: ignore[reportPrivateUsage]
     _handle_create_observations_contradiction,  # pyright: ignore[reportPrivateUsage]
+    _handle_create_observations_deductive,  # pyright: ignore[reportPrivateUsage]
+    _handle_create_observations_inductive,  # pyright: ignore[reportPrivateUsage]
     _handle_delete_observations,  # pyright: ignore[reportPrivateUsage]
+    _handle_edit_peer_card,  # pyright: ignore[reportPrivateUsage]
     _handle_extract_preferences,  # pyright: ignore[reportPrivateUsage]
     _handle_finish_consolidation,  # pyright: ignore[reportPrivateUsage]
     _handle_get_messages_by_date_range,  # pyright: ignore[reportPrivateUsage]
     _handle_get_observation_context,  # pyright: ignore[reportPrivateUsage]
     _handle_get_peer_card,  # pyright: ignore[reportPrivateUsage]
+    _handle_get_reasoning_chain,
     _handle_get_recent_history,  # pyright: ignore[reportPrivateUsage]
     _handle_get_recent_observations,  # pyright: ignore[reportPrivateUsage]
     _handle_get_session_summary,  # pyright: ignore[reportPrivateUsage]
@@ -44,6 +51,7 @@ from src.utils.agent_tools import (
     get_observation_context,
     get_recent_history,
 )
+from src.utils.types import ToolResult
 
 # =============================================================================
 # Fixtures
@@ -219,9 +227,12 @@ class TestCreateObservations:
     async def test_dialectic_context_forces_deductive(
         self,
         db_session: AsyncSession,
+        tool_test_data: Any,
         make_tool_context: Callable[..., ToolContext],
     ):
         """Dialectic context (no current_messages) forces observations to be deductive."""
+        *_, documents = tool_test_data
+        source_ids = [documents[0].id, documents[1].id]
         ctx = make_tool_context(current_messages=None)
 
         result = await _handle_create_observations(
@@ -230,7 +241,7 @@ class TestCreateObservations:
                 "observations": [
                     {
                         "content": "Inferred preference for quiet spaces",
-                        "source_ids": ["premise1", "premise2"],
+                        "source_ids": list(source_ids),
                         "premises": [
                             "User mentioned working in libraries",
                             "User avoids noisy cafes",
@@ -250,7 +261,7 @@ class TestCreateObservations:
         doc = (await db_session.execute(stmt)).scalar_one_or_none()
         assert doc is not None
         assert doc.level == "deductive"
-        assert doc.source_ids == ["premise1", "premise2"]
+        assert doc.source_ids == source_ids
 
     async def test_non_deriver_context_rejects_explicit(
         self,
@@ -285,10 +296,12 @@ class TestCreateObservations:
     async def test_source_ids_display_prefix_is_stripped(
         self,
         db_session: AsyncSession,
+        tool_test_data: Any,
         make_tool_context: Callable[..., ToolContext],
     ):
         """Models sometimes copy the '[id:xxx]' display format into source_ids;
         the prefix must be stripped so provenance links reference real IDs."""
+        *_, documents = tool_test_data
         ctx = make_tool_context(current_messages=None)
 
         result = await _handle_create_observations(
@@ -297,7 +310,10 @@ class TestCreateObservations:
                 "observations": [
                     {
                         "content": "Inferred preference for early mornings",
-                        "source_ids": ["id:premise1", "ID:premise2"],
+                        "source_ids": [
+                            f"id:{documents[0].id}",
+                            f"ID:{documents[1].id}",
+                        ],
                         "premises": [
                             "User schedules meetings before 9am",
                             "User mentions waking at 5:30",
@@ -314,7 +330,160 @@ class TestCreateObservations:
         )
         doc = (await db_session.execute(stmt)).scalar_one_or_none()
         assert doc is not None
-        assert doc.source_ids == ["premise1", "premise2"]
+        assert doc.source_ids == [documents[0].id, documents[1].id]
+
+    async def test_fabricated_source_ids_reject_ungrounded_observation(
+        self,
+        db_session: AsyncSession,
+        make_tool_context: Callable[..., ToolContext],
+    ):
+        """An observation whose cited source_ids resolve to no existing
+        documents must be rejected and surfaced as a failure, not persisted
+        with false provenance."""
+        ctx = make_tool_context(current_messages=None)
+
+        result = await _handle_create_observations(
+            ctx,
+            {
+                "observations": [
+                    {
+                        "content": "Conclusion citing invented evidence",
+                        "source_ids": [
+                            "fabricated-id-that-does-not-exist-1",
+                            "fabricated-id-that-does-not-exist-2",
+                        ],
+                        "premises": ["Premise that was never observed"],
+                    },
+                ]
+            },
+        )
+
+        assert "Created 0 observations" in result
+        assert "source_ids" in str(result)
+
+        stmt = select(models.Document).where(
+            models.Document.content == "Conclusion citing invented evidence"
+        )
+        doc = (await db_session.execute(stmt)).scalar_one_or_none()
+        assert doc is None
+
+    async def test_fabricated_source_ids_stripped_when_real_source_remains(
+        self,
+        db_session: AsyncSession,
+        tool_test_data: Any,
+        make_tool_context: Callable[..., ToolContext],
+    ):
+        """Fabricated ids are dropped while the observation survives on its
+        remaining real sources."""
+        *_, documents = tool_test_data
+        real_id = documents[0].id
+        ctx = make_tool_context(current_messages=None)
+
+        result = await _handle_create_observations(
+            ctx,
+            {
+                "observations": [
+                    {
+                        "content": "Conclusion citing mixed evidence",
+                        "source_ids": [real_id, "fabricated-id-that-does-not-exist"],
+                        "premises": ["User likes coffee"],
+                    },
+                ]
+            },
+        )
+
+        assert "Created 1 observations" in result
+
+        stmt = select(models.Document).where(
+            models.Document.content == "Conclusion citing mixed evidence"
+        )
+        doc = (await db_session.execute(stmt)).scalar_one_or_none()
+        assert doc is not None
+        assert doc.source_ids == [real_id]
+
+    async def test_contradiction_rejected_when_only_one_real_source_remains(
+        self,
+        db_session: AsyncSession,
+        tool_test_data: Any,
+        make_tool_context: Callable[..., ToolContext],
+    ):
+        """A contradiction must still have two real sources after fabricated
+        source IDs are removed."""
+        *_, documents = tool_test_data
+        real_id = documents[0].id
+        ctx = make_tool_context(current_messages=None)
+
+        result = await _handle_create_observations(
+            ctx,
+            {
+                "observations": [
+                    {
+                        "content": "Conflicting claims with one invented citation",
+                        "level": "contradiction",
+                        "source_ids": [
+                            real_id,
+                            "fabricated-id-that-does-not-exist",
+                        ],
+                        "sources": [
+                            "The user said they prefer tea",
+                            "The user said they prefer coffee",
+                        ],
+                    },
+                ]
+            },
+        )
+
+        assert "Created 0 observations" in result
+        assert "Failed 1" in result
+        assert "requires at least 2 real source(s)" in str(result)
+
+        stmt = select(models.Document).where(
+            models.Document.content == "Conflicting claims with one invented citation"
+        )
+        doc = (await db_session.execute(stmt)).scalar_one_or_none()
+        assert doc is None
+
+    async def test_mixed_batch_keeps_grounded_rejects_ungrounded(
+        self,
+        db_session: AsyncSession,
+        tool_test_data: Any,
+        make_tool_context: Callable[..., ToolContext],
+    ):
+        """A batch mixing grounded and ungrounded observations persists only
+        the grounded one and reports the other as failed."""
+        *_, documents = tool_test_data
+        real_id = documents[1].id
+        ctx = make_tool_context(current_messages=None)
+
+        result = await _handle_create_observations(
+            ctx,
+            {
+                "observations": [
+                    {
+                        "content": "Grounded conclusion",
+                        "source_ids": [real_id],
+                        "premises": ["User works remotely"],
+                    },
+                    {
+                        "content": "Ungrounded conclusion",
+                        "source_ids": ["fabricated-id-that-does-not-exist"],
+                        "premises": ["Premise that was never observed"],
+                    },
+                ]
+            },
+        )
+
+        assert "Created 1 observations" in result
+        assert "Failed 1" in result
+
+        stmt = select(models.Document).where(
+            models.Document.content.in_(
+                ["Grounded conclusion", "Ungrounded conclusion"]
+            )
+        )
+        docs = (await db_session.execute(stmt)).scalars().all()
+        assert len(docs) == 1
+        assert docs[0].content == "Grounded conclusion"
 
     async def test_empty_observations_list_returns_error(
         self, make_tool_context: Callable[..., ToolContext]
@@ -328,6 +497,115 @@ class TestCreateObservations:
         # Handlers may return ToolResult (); str() returns .content.
         assert "empty" in str(result).lower()
 
+    async def test_non_object_observations_rejected_not_raised(
+        self,
+        db_session: AsyncSession,
+        tool_test_data: Any,
+        make_tool_context: Callable[..., ToolContext],
+    ):
+        """Bare-string items become per-item failures; valid siblings still land."""
+        *_, documents = tool_test_data
+        ctx = make_tool_context(current_messages=None)
+
+        result = await _handle_create_observations_deductive(
+            ctx,
+            {
+                "observations": [
+                    "User prefers quiet spaces",
+                    {
+                        "content": "Valid sibling deduction",
+                        "source_ids": [documents[0].id],
+                        "premises": ["User works in libraries"],
+                    },
+                ]
+            },
+        )
+
+        assert "Created 1 observations" in result
+        assert "Failed 1" in result
+        assert "must be an object" in str(result)
+
+        stmt = select(models.Document).where(
+            models.Document.content == "Valid sibling deduction"
+        )
+        doc = (await db_session.execute(stmt)).scalar_one_or_none()
+        assert doc is not None
+        assert doc.level == "deductive"
+
+    async def test_nested_list_observation_rejected_not_raised(
+        self,
+        db_session: AsyncSession,
+        tool_test_data: Any,
+        make_tool_context: Callable[..., ToolContext],
+    ):
+        """A nested list item is a per-item failure; valid siblings still land."""
+        *_, documents = tool_test_data
+        ctx = make_tool_context(current_messages=None)
+        inductive = {
+            "source_ids": [documents[0].id, documents[1].id],
+            "sources": ["User works in libraries", "User avoids noisy cafes"],
+            "pattern_type": "preference",
+            "confidence": "medium",
+        }
+
+        result = await _handle_create_observations_inductive(
+            ctx,
+            {
+                "observations": [
+                    {"content": "Top-level induction", **inductive},
+                    [{"content": "Nested induction", **inductive}],
+                ]
+            },
+        )
+
+        assert "Created 1 observations" in result
+        assert "Failed 1" in result
+        assert "got list" in str(result)
+
+        stmt = select(models.Document).where(
+            models.Document.content.in_(["Top-level induction", "Nested induction"])
+        )
+        docs = (await db_session.execute(stmt)).scalars().all()
+        assert [d.content for d in docs] == ["Top-level induction"]
+        assert docs[0].level == "inductive"
+
+    async def test_all_string_observations_returns_error(
+        self, make_tool_context: Callable[..., ToolContext]
+    ):
+        """A list of only bare strings returns an error instead of raising."""
+        ctx = make_tool_context(current_messages=None)
+
+        result = await _handle_create_observations_inductive(
+            ctx, {"observations": ["pattern one", "pattern two"]}
+        )
+
+        assert "ERROR: All observations failed validation" in str(result)
+        assert "must be an object" in str(result)
+
+    @pytest.mark.parametrize(
+        "observations",
+        [
+            json.dumps([{"content": "Stringified", "source_ids": ["x"]}]),
+            "not json at all",
+            42,
+            {"content": "Single object", "source_ids": ["x"]},
+        ],
+        ids=["json_string", "plain_string", "int", "single_object"],
+    )
+    async def test_non_list_observations_returns_error(
+        self,
+        make_tool_context: Callable[..., ToolContext],
+        observations: Any,
+    ):
+        """Anything other than a list is rejected without coercion."""
+        ctx = make_tool_context(current_messages=None)
+
+        result = await _handle_create_observations_deductive(
+            ctx, {"observations": observations}
+        )
+
+        assert "ERROR: observations must be a list of objects" in str(result)
+
     async def test_contradiction_tool_writes_a_contradiction_level_row(
         self,
         db_session: AsyncSession,
@@ -340,7 +618,8 @@ class TestCreateObservations:
         only creation tool forced `level="deductive"`, so the whole workspace held zero
         contradiction rows despite the prompt explicitly asking for them.
         """
-        workspace, peer1, peer2, _session, _, _ = tool_test_data
+        workspace, peer1, peer2, _session, _, documents = tool_test_data
+        source_ids = [documents[0].id, documents[1].id]
         ctx = make_tool_context(current_messages=None)
 
         result = await _handle_create_observations_contradiction(
@@ -349,7 +628,7 @@ class TestCreateObservations:
                 "observations": [
                     {
                         "content": "Claims both to love and to hate coffee",
-                        "source_ids": ["obs_a", "obs_b"],
+                        "source_ids": source_ids,
                         "sources": ["I love coffee", "I hate coffee"],
                     }
                 ]
@@ -368,7 +647,7 @@ class TestCreateObservations:
             )
         ).scalar_one()
         assert doc.level == "contradiction"
-        assert doc.source_ids == ["obs_a", "obs_b"]
+        assert doc.source_ids == source_ids
         assert (doc.internal_metadata or {}).get("sources") == [
             "I love coffee",
             "I hate coffee",
@@ -440,8 +719,9 @@ class TestCreateObservations:
             observer: str,
             observed: str,
             deduplicate: bool = False,
+            history: DreamHistoryTarget | None = None,
         ) -> crud.CreateDocumentsResult:
-            _ = (workspace_name, observer, observed, deduplicate)
+            _ = (workspace_name, observer, observed, deduplicate, history)
             created_documents.extend(documents)
             return crud.CreateDocumentsResult(created_documents=documents)
 
@@ -503,8 +783,9 @@ class TestCreateObservations:
             observer: str,
             observed: str,
             deduplicate: bool = False,
+            history: DreamHistoryTarget | None = None,
         ) -> crud.CreateDocumentsResult:
-            _ = (workspace_name, observer, observed, deduplicate)
+            _ = (workspace_name, observer, observed, deduplicate, history)
             created_documents.extend(documents)
             return crud.CreateDocumentsResult(created_documents=documents)
 
@@ -564,8 +845,9 @@ class TestCreateObservations:
             observer: str,
             observed: str,
             deduplicate: bool = False,
+            history: DreamHistoryTarget | None = None,
         ) -> crud.CreateDocumentsResult:
-            _ = (workspace_name, observer, observed, deduplicate)
+            _ = (workspace_name, observer, observed, deduplicate, history)
             created_documents.extend(documents)
             return crud.CreateDocumentsResult(created_documents=documents)
 
@@ -622,8 +904,9 @@ class TestCreateObservations:
             observer: str,
             observed: str,
             deduplicate: bool = False,
+            history: DreamHistoryTarget | None = None,
         ) -> crud.CreateDocumentsResult:
-            _ = (workspace_name, observer, observed, deduplicate)
+            _ = (workspace_name, observer, observed, deduplicate, history)
             return crud.CreateDocumentsResult(created_documents=documents)
 
         monkeypatch.setattr(
@@ -717,8 +1000,9 @@ class TestCreateObservations:
             observer: str,
             observed: str,
             deduplicate: bool = False,
+            history: DreamHistoryTarget | None = None,
         ) -> crud.CreateDocumentsResult:
-            _ = (workspace_name, observer, observed)
+            _ = (workspace_name, observer, observed, history)
             captured["deduplicate"] = deduplicate
             return crud.CreateDocumentsResult(created_documents=documents)
 
@@ -806,6 +1090,39 @@ class TestDeleteObservations:
 
         # Should report 0 deleted (graceful handling)
         assert "Deleted 0 observations" in result
+
+    @pytest.mark.parametrize(
+        "shape", ["nested_list", "non_string_item", "json_string", "bare_string"]
+    )
+    async def test_malformed_observation_ids_rejected_without_deleting(
+        self,
+        db_session: AsyncSession,
+        tool_test_data: Any,
+        make_tool_context: Callable[..., ToolContext],
+        shape: str,
+    ):
+        """Anything other than a list of strings is rejected and deletes nothing."""
+        *_, documents = tool_test_data
+        doc_id: str = documents[0].id
+        observation_ids: Any = {
+            "nested_list": [[doc_id]],
+            "non_string_item": [doc_id, 42],
+            "json_string": json.dumps([doc_id]),
+            "bare_string": doc_id,
+        }[shape]
+        ctx = make_tool_context(include_observation_ids=True)
+
+        result = await _handle_delete_observations(
+            ctx, {"observation_ids": observation_ids}
+        )
+
+        assert "ERROR: observation_ids must be a list of observation ID strings" in (
+            str(result)
+        )
+        db_session.expire(documents[0])
+        stmt = select(models.Document).where(models.Document.id == doc_id)
+        doc = (await db_session.execute(stmt)).scalar_one()
+        assert doc.deleted_at is None
 
     async def test_delete_batch_emits_levels_for_successful_only(
         self,
@@ -1107,6 +1424,47 @@ class TestSearchMessages:
 
         assert seen_limits == [1]
 
+    @pytest.mark.parametrize("allowlist", [None, ["chat-a"]])
+    async def test_reads_only_its_session_when_pinned(
+        self,
+        make_tool_context: Callable[..., ToolContext],
+        monkeypatch: pytest.MonkeyPatch,
+        allowlist: list[str] | None,
+    ):
+        """Unpinned, the search is scoped by the message allowlist rather than
+        the session and the observer's memberships."""
+        ctx = dataclasses.replace(
+            make_tool_context(), message_session_allowlist=allowlist
+        )
+        seen: list[tuple[str | None, str | None]] = []
+
+        async def fake_embed(query: str) -> list[float]:
+            _ = query
+            return [0.1, 0.2, 0.3]
+
+        async def fake_search_messages(
+            workspace_name: str,
+            session_name: str | None,
+            query: str,
+            limit: int = 10,
+            *,
+            observer: str | None = None,
+            **_kwargs: Any,
+        ) -> list[Any]:
+            _ = (workspace_name, query, limit)
+            seen.append((session_name, observer))
+            return []
+
+        monkeypatch.setattr("src.utils.agent_tools.embedding_client.embed", fake_embed)
+        monkeypatch.setattr(
+            "src.utils.agent_tools.crud.search_messages", fake_search_messages
+        )
+
+        await _handle_search_messages(ctx, {"query": "anything"})
+
+        pinned = allowlist is None
+        assert seen == [(ctx.session_name, ctx.observer) if pinned else (None, None)]
+
 
 @pytest.mark.asyncio
 class TestGrepMessages:
@@ -1292,6 +1650,94 @@ class TestGetObservationContext:
 
 
 @pytest.mark.asyncio
+class TestGetReasoningChain:
+    """Tests for _handle_get_reasoning_chain."""
+
+    async def _create_tree(
+        self,
+        db_session: AsyncSession,
+        workspace: models.Workspace,
+        observer: models.Peer,
+        observed: models.Peer,
+    ) -> tuple[models.Document, models.Document]:
+        """Create a premise and a deductive conclusion derived from it."""
+        premise = models.Document(
+            workspace_name=workspace.name,
+            observer=observer.name,
+            observed=observed.name,
+            content="User works late at night",
+        )
+        db_session.add(premise)
+        await db_session.flush()
+
+        derived = models.Document(
+            workspace_name=workspace.name,
+            observer=observer.name,
+            observed=observed.name,
+            content="User is likely a night owl",
+            level="deductive",
+            source_ids=[premise.id],
+        )
+        db_session.add(derived)
+        # Commit so the handler's own tracked_db session can see the data.
+        await db_session.commit()
+        return premise, derived
+
+    async def test_traverses_derived_conclusions(
+        self,
+        db_session: AsyncSession,
+        tool_test_data: Any,
+        make_tool_context: Callable[..., ToolContext],
+    ):
+        """Walking upward from a premise finds the conclusions derived from it."""
+        workspace, peer1, peer2, _, _, _ = tool_test_data
+        premise, derived = await self._create_tree(db_session, workspace, peer1, peer2)
+        ctx = make_tool_context()
+
+        result = await _handle_get_reasoning_chain(
+            ctx, {"observation_id": premise.id, "direction": "conclusions"}
+        )
+
+        assert f"[id:{derived.id}]" in result
+        assert "User is likely a night owl" in result
+
+    async def test_traverses_premises(
+        self,
+        db_session: AsyncSession,
+        tool_test_data: Any,
+        make_tool_context: Callable[..., ToolContext],
+    ):
+        """Walking downward from a derived conclusion finds its premises."""
+        workspace, peer1, peer2, _, _, _ = tool_test_data
+        premise, derived = await self._create_tree(db_session, workspace, peer1, peer2)
+        ctx = make_tool_context()
+
+        result = await _handle_get_reasoning_chain(
+            ctx, {"observation_id": derived.id, "direction": "premises"}
+        )
+
+        assert f"[id:{premise.id}]" in result
+        assert "User works late at night" in result
+
+    async def test_leaf_has_no_derived_conclusions(
+        self,
+        db_session: AsyncSession,
+        tool_test_data: Any,
+        make_tool_context: Callable[..., ToolContext],
+    ):
+        """A conclusion nothing was derived from reports none found."""
+        workspace, peer1, peer2, _, _, _ = tool_test_data
+        _, derived = await self._create_tree(db_session, workspace, peer1, peer2)
+        ctx = make_tool_context()
+
+        result = await _handle_get_reasoning_chain(
+            ctx, {"observation_id": derived.id, "direction": "conclusions"}
+        )
+
+        assert "None found" in result
+
+
+@pytest.mark.asyncio
 class TestGetSessionSummary:
     """Tests for _handle_get_session_summary."""
 
@@ -1351,6 +1797,232 @@ class TestGetSessionSummary:
 # =============================================================================
 # Unit Tests: Peer Card Tools
 # =============================================================================
+
+
+@pytest.mark.asyncio
+class TestEditPeerCard:
+    """Tests for _handle_edit_peer_card."""
+
+    async def _card(
+        self, db_session: AsyncSession, workspace: Any, peer1: Any, peer2: Any
+    ) -> list[str] | None:
+        await db_session.refresh(peer1)
+        return await crud.get_peer_card(
+            db_session,
+            workspace_name=workspace.name,
+            observer=peer1.name,
+            observed=peer2.name,
+        )
+
+    async def test_adds_removes_and_replaces_in_one_call(
+        self,
+        db_session: AsyncSession,
+        tool_test_data: Any,
+        make_tool_context: Callable[..., ToolContext],
+    ):
+        workspace, peer1, peer2, _, _, _ = tool_test_data
+        ctx = make_tool_context()
+        await _handle_update_peer_card(
+            ctx,
+            {
+                "content": [
+                    "IDENTITY: Name: John",
+                    "ATTRIBUTE: Location: NYC",
+                    "ATTRIBUTE: Tool: Vim",
+                ]
+            },
+        )
+
+        result = await _handle_edit_peer_card(
+            ctx,
+            {
+                "add": ["ATTRIBUTE: Tool: Zed", "ATTRIBUTE: Employer: Acme"],
+                # Matched case- and whitespace-insensitively.
+                "remove": ["attribute: tool:   vim"],
+            },
+        )
+
+        assert isinstance(result, ToolResult)
+        assert result.metadata["peer_card_updated"] is True
+        assert "added 2, removed 1" in result.content
+        assert await self._card(db_session, workspace, peer1, peer2) == [
+            "IDENTITY: Name: John",
+            "ATTRIBUTE: Location: NYC",
+            "ATTRIBUTE: Tool: Zed",
+            "ATTRIBUTE: Employer: Acme",
+        ]
+
+    async def test_creates_a_card_when_there_is_none(
+        self,
+        db_session: AsyncSession,
+        tool_test_data: Any,
+        make_tool_context: Callable[..., ToolContext],
+    ):
+        workspace, peer1, peer2, _, _, _ = tool_test_data
+        ctx = make_tool_context()
+        await _handle_edit_peer_card(ctx, {"add": ["IDENTITY: Name: John"]})
+        assert await self._card(db_session, workspace, peer1, peer2) == [
+            "IDENTITY: Name: John"
+        ]
+
+    async def test_full_card_takes_a_swap_but_refuses_growth(
+        self,
+        db_session: AsyncSession,
+        tool_test_data: Any,
+        make_tool_context: Callable[..., ToolContext],
+    ):
+        workspace, peer1, peer2, _, _, _ = tool_test_data
+        ctx = make_tool_context()
+        full = [f"IDENTITY: Aliases: alias-{i}" for i in range(MAX_PEER_CARD_FACTS)]
+        await _handle_update_peer_card(ctx, {"content": full})
+
+        refused = await _handle_edit_peer_card(
+            ctx, {"add": ["ATTRIBUTE: Employer: Acme"]}
+        )
+        assert isinstance(refused, str)
+        assert "Not applied" in refused and "Remove at least 1" in refused
+        assert await self._card(db_session, workspace, peer1, peer2) == full
+
+        swapped = await _handle_edit_peer_card(
+            ctx,
+            {
+                "add": ["ATTRIBUTE: Employer: Acme"],
+                "remove": ["IDENTITY: Aliases: alias-0"],
+            },
+        )
+        assert isinstance(swapped, ToolResult)
+        assert await self._card(db_session, workspace, peer1, peer2) == [
+            *full[1:],
+            "ATTRIBUTE: Employer: Acme",
+        ]
+
+    async def test_card_over_the_limit_can_shrink_but_not_grow(
+        self,
+        db_session: AsyncSession,
+        tool_test_data: Any,
+        make_tool_context: Callable[..., ToolContext],
+    ):
+        workspace, peer1, peer2, _, _, _ = tool_test_data
+        ctx = make_tool_context()
+        # The API sets a card of any length; update_peer_card would truncate.
+        oversized = [
+            f"IDENTITY: Aliases: alias-{i}" for i in range(MAX_PEER_CARD_FACTS + 5)
+        ]
+        await crud.set_peer_card(
+            db_session,
+            workspace_name=workspace.name,
+            peer_card=oversized,
+            observer=peer1.name,
+            observed=peer2.name,
+        )
+
+        refused = await _handle_edit_peer_card(
+            ctx, {"add": ["ATTRIBUTE: Employer: Acme"]}
+        )
+        assert isinstance(refused, str)
+        assert "Not applied" in refused and "Remove at least 1" in refused
+
+        removed = await _handle_edit_peer_card(
+            ctx, {"remove": ["IDENTITY: Aliases: alias-0"]}
+        )
+        assert isinstance(removed, ToolResult)
+        assert "over the limit of 40: it can shrink but not grow" in removed.content
+        assert await self._card(db_session, workspace, peer1, peer2) == oversized[1:]
+
+    async def test_reports_invalid_additions_and_applies_the_rest(
+        self,
+        db_session: AsyncSession,
+        tool_test_data: Any,
+        make_tool_context: Callable[..., ToolContext],
+    ):
+        workspace, peer1, peer2, _, _, _ = tool_test_data
+        ctx = make_tool_context()
+        await _handle_update_peer_card(ctx, {"content": ["IDENTITY: Name: John"]})
+
+        result = await _handle_edit_peer_card(
+            ctx, {"add": ["ATTRIBUTE: Location: NYC", "TRAIT: Analytical"]}
+        )
+
+        assert isinstance(result, ToolResult)
+        assert "Rejected 1 of 2" in result.content
+        assert await self._card(db_session, workspace, peer1, peer2) == [
+            "IDENTITY: Name: John",
+            "ATTRIBUTE: Location: NYC",
+        ]
+
+    async def test_a_removal_not_on_the_card_refuses_the_whole_edit(
+        self,
+        db_session: AsyncSession,
+        tool_test_data: Any,
+        make_tool_context: Callable[..., ToolContext],
+    ):
+        workspace, peer1, peer2, _, _, _ = tool_test_data
+        ctx = make_tool_context()
+        card = ["IDENTITY: Name: John", "ATTRIBUTE: Works on project Foo"]
+        await _handle_update_peer_card(ctx, {"content": card})
+
+        # A paraphrased removal must not leave the old entry beside the new one.
+        result = await _handle_edit_peer_card(
+            ctx,
+            {
+                "add": ["ATTRIBUTE: Works on project Bar"],
+                "remove": [
+                    "IDENTITY: Name: John",
+                    "ATTRIBUTE: Works on Foo",
+                ],
+            },
+        )
+
+        assert isinstance(result, str)
+        assert "Not applied" in result and "not on the card" in result
+        assert "ATTRIBUTE: Works on Foo" in result
+        assert await self._card(db_session, workspace, peer1, peer2) == card
+
+    async def test_a_rejected_replacement_refuses_the_whole_edit(
+        self,
+        db_session: AsyncSession,
+        tool_test_data: Any,
+        make_tool_context: Callable[..., ToolContext],
+    ):
+        workspace, peer1, peer2, _, _, _ = tool_test_data
+        ctx = make_tool_context()
+        card = ["IDENTITY: Name: John", "ATTRIBUTE: Works on project Foo"]
+        await _handle_update_peer_card(ctx, {"content": card})
+
+        # The replacement fails validation (TRAIT is not an allowed kind), so
+        # the old entry must stay rather than vanish with nothing in its place.
+        result = await _handle_edit_peer_card(
+            ctx,
+            {
+                "add": ["TRAIT: Works on project Bar"],
+                "remove": ["ATTRIBUTE: Works on project Foo"],
+            },
+        )
+
+        assert isinstance(result, str)
+        assert "Not applied" in result
+        assert await self._card(db_session, workspace, peer1, peer2) == card
+
+    async def test_no_op_and_empty_edits_do_not_write(
+        self,
+        db_session: AsyncSession,
+        tool_test_data: Any,
+        make_tool_context: Callable[..., ToolContext],
+    ):
+        workspace, peer1, peer2, _, _, _ = tool_test_data
+        ctx = make_tool_context()
+        await _handle_update_peer_card(ctx, {"content": ["IDENTITY: Name: John"]})
+
+        assert "Nothing to edit" in await _handle_edit_peer_card(ctx, {})
+        assert "No change" in await _handle_edit_peer_card(
+            ctx, {"add": ["IDENTITY: name:  JOHN"]}
+        )
+        assert "leave the card empty" in await _handle_edit_peer_card(
+            ctx, {"remove": ["IDENTITY: Name: John"]}
+        )
+        assert await self._card(db_session, workspace, peer1, peer2) == [
+            "IDENTITY: Name: John"
+        ]
 
 
 @pytest.mark.asyncio
@@ -1577,6 +2249,113 @@ class TestUpdatePeerCard:
             observed=peer2.name,
         )
         assert peer_card == ["IDENTITY: Name: Dana"]
+
+    async def test_strips_nul_before_validation_and_dedupe(
+        self,
+        db_session: AsyncSession,
+        tool_test_data: Any,
+        make_tool_context: Callable[..., ToolContext],
+    ):
+        """NUL is stripped before validation and dedupe, and never reaches jsonb."""
+        from src.utils.types import ToolResult
+
+        workspace, peer1, peer2, _, _, _ = tool_test_data
+        ctx = make_tool_context()
+
+        result = await _handle_update_peer_card(
+            ctx,
+            {
+                "content": [
+                    "IDENTITY: Name: Al\x00ice",
+                    "IDENTITY: Name: Alice\x00",  # duplicate once stripped
+                    "IDENTITY:\x00 Nick: Ali",  # prefix only valid once stripped
+                    "IDENTITY: \x00",  # empty body once stripped
+                    "ATTRIBUTE: Handle: \\u0000",  # literal text, not a NUL
+                ]
+            },
+        )
+
+        assert isinstance(result, ToolResult)
+        assert "\x00" not in result.content
+        assert result.metadata is not None
+        assert result.metadata["facts_count"] == 3
+        assert result.metadata["rejected_count"] == 1
+
+        await db_session.refresh(peer1)
+        peer_card = await crud.get_peer_card(
+            db_session,
+            workspace_name=workspace.name,
+            observer=peer1.name,
+            observed=peer2.name,
+        )
+        assert peer_card == [
+            "IDENTITY: Name: Alice",
+            "IDENTITY: Nick: Ali",
+            "ATTRIBUTE: Handle: \\u0000",
+        ]
+
+    async def test_nul_only_update_preserves_existing_card(
+        self,
+        db_session: AsyncSession,
+        tool_test_data: Any,
+        make_tool_context: Callable[..., ToolContext],
+    ):
+        """An update that is empty once NUL is stripped keeps the existing card."""
+        workspace, peer1, peer2, _, _, _ = tool_test_data
+        ctx = make_tool_context()
+
+        await _handle_update_peer_card(ctx, {"content": ["IDENTITY: Name: Erin"]})
+
+        result = await _handle_update_peer_card(
+            ctx, {"content": ["\x00", " \x00\x00 ", "IDENTITY: \x00"]}
+        )
+        assert "rejected all 1" in str(result).lower()
+        assert "\x00" not in str(result)
+
+        await db_session.refresh(peer1)
+        peer_card = await crud.get_peer_card(
+            db_session,
+            workspace_name=workspace.name,
+            observer=peer1.name,
+            observed=peer2.name,
+        )
+        assert peer_card == ["IDENTITY: Name: Erin"]
+
+    async def test_length_cap_and_fact_cap_apply_to_stripped_text(
+        self,
+        db_session: AsyncSession,
+        tool_test_data: Any,
+        make_tool_context: Callable[..., ToolContext],
+    ):
+        """NUL padding counts toward neither the per-entry length cap nor the fact cap."""
+        workspace, peer1, peer2, _, _, _ = tool_test_data
+        ctx = make_tool_context()
+
+        prefix = "IDENTITY: "
+        at_cap = prefix + "x" * (MAX_PEER_CARD_ENTRY_LENGTH - len(prefix))
+        over_cap = prefix + "y" * (MAX_PEER_CARD_ENTRY_LENGTH - len(prefix) + 1)
+        # Each alias appears twice, differing only by NUL: 2x the fact cap raw,
+        # exactly the cap once stripped and deduped.
+        aliases = [f"ATTRIBUTE: Alias: a-{i}" for i in range(MAX_PEER_CARD_FACTS - 1)]
+        content = [
+            at_cap + "\x00" * 5,
+            over_cap + "\x00" * 5,
+            *aliases,
+            *(f"{a}\x00" for a in aliases),
+        ]
+
+        await _handle_update_peer_card(ctx, {"content": content})
+
+        await db_session.refresh(peer1)
+        peer_card = await crud.get_peer_card(
+            db_session,
+            workspace_name=workspace.name,
+            observer=peer1.name,
+            observed=peer2.name,
+        )
+        assert peer_card is not None
+        assert peer_card == [at_cap, *aliases]
+        assert len(peer_card) == MAX_PEER_CARD_FACTS
 
 
 class TestPeerCardEntryValidator:

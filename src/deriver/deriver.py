@@ -2,6 +2,7 @@ import logging
 import re
 import time
 from datetime import UTC, datetime
+from typing import Any
 from zoneinfo import ZoneInfo
 
 from nanoid import generate as generate_nanoid
@@ -10,9 +11,9 @@ from src import crud
 from src.config import ConfiguredModelSettings, settings
 from src.crud.representation import RepresentationManager
 from src.dependencies import tracked_db
-from src.exceptions import RepresentationSaveError
-from src.llm import honcho_llm_call
-from src.llm.types import LLMTelemetryContext
+from src.exceptions import EmptyRepresentationError, RepresentationSaveError
+from src.llm import HonchoLLMCallResponse, honcho_llm_call
+from src.llm.types import LLMTelemetryContext, degraded_response_parse_class
 from src.models import Message
 from src.schemas import ResolvedConfiguration
 from src.telemetry import prometheus_metrics
@@ -30,13 +31,17 @@ from src.telemetry.prometheus.metrics import (
 )
 from src.telemetry.sentry import with_sentry_transaction
 from src.utils.config_helpers import get_configuration
-from src.utils.formatting import format_new_turn_with_timestamp, utc_now_iso
+from src.utils.formatting import utc_now_iso
 from src.utils.representation import PromptRepresentation, Representation
 from src.utils.retryable_errors import is_retryable_error
 from src.utils.tokens import track_deriver_input_tokens
 
 from .enqueue import is_low_value_for_deriver
-from .prompts import estimate_deriver_prompt_tokens, minimal_deriver_prompt
+from .prompts import (
+    estimate_deriver_prompt_tokens,
+    format_deriver_message,
+    minimal_deriver_prompt,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -104,7 +109,7 @@ async def process_representation_tasks_batch(
     hit_batch_token_cap: bool = False,
     was_flush_enabled: bool = False,
     batch_max_tokens: int = 0,
-) -> None:
+) -> dict[str, str]:
     """
     Process messages with minimal overhead - single LLM call, save to multiple collections.
 
@@ -117,9 +122,17 @@ async def process_representation_tasks_batch(
         hit_batch_token_cap: queue batcher clamped this batch to fit
         was_flush_enabled: DERIVER.FLUSH_ENABLED snapshot at batch time
         batch_max_tokens: DERIVER.REPRESENTATION_BATCH_TARGET_INPUT_TOKENS snapshot
+
+    Returns:
+        The observers whose save failed while another's succeeded, each with its
+        error. Empty when every save succeeded or there was nothing to save.
+
+    Raises:
+        The first retryable save error, or RepresentationSaveError when every
+        observer's save failed.
     """
     if not messages:
-        return
+        return {}
 
     overall_start = time.perf_counter()
 
@@ -144,7 +157,7 @@ async def process_representation_tasks_batch(
 
     # Skip if disabled
     if message_level_configuration.reasoning.enabled is False:
-        return
+        return {}
 
     custom_instructions = message_level_configuration.reasoning.custom_instructions
 
@@ -172,13 +185,17 @@ async def process_representation_tasks_batch(
     # See doc/memory_layer_decision.md §27.
     display_names = observed_display_names(messages)
     formatted_messages = "\n".join(
-        format_new_turn_with_timestamp(
-            msg.content,
+        format_deriver_message(
+            idx,
+            msg.peer_name,
+            observed,
             _to_local_datetime(msg.created_at),
-            speaker_label(msg.peer_name, display_names.get(msg.peer_name)),
+            msg.content,
+            label=speaker_label(msg.peer_name, display_names.get(msg.peer_name)),
         )
-        for msg in messages
+        for idx, msg in enumerate(messages)
     )
+    prompt_message_ids = [msg.public_id for msg in messages]
 
     # Persist the cards we just observed into `session_peers.internal_metadata`, which is
     # the per-(session, peer) home they never had. Written here rather than by the client
@@ -226,7 +243,7 @@ async def process_representation_tasks_batch(
             latest_message.session_name,
             observed,
         )
-        return
+        return {}
 
     messages_tokens = sum(
         msg.token_count for msg in messages if msg.id in queue_item_message_ids_set
@@ -260,6 +277,30 @@ async def process_representation_tasks_batch(
     max_tokens = base_model_config.max_output_tokens or settings.LLM.DEFAULT_MAX_TOKENS
     model_config = base_model_config
 
+    message_ids = [m.id for m in messages if m.peer_name == observed]
+
+    def refuse_degraded_empty(response: HonchoLLMCallResponse[Any]) -> None:
+        """Raise inside the retried call so a truncated or filtered empty
+        consumes an attempt and reaches the fallback model."""
+        if not message_ids:
+            return
+        content = response.content
+        if not isinstance(content, PromptRepresentation):
+            # A provider refusal comes back as its text, not the model.
+            parse_class = "content_filtered"
+        elif content.explicit:
+            return
+        else:
+            parse_class = degraded_response_parse_class(response)
+            if parse_class is None:
+                return
+        raise EmptyRepresentationError.for_prompt(
+            prompt,
+            parse_class=parse_class,
+            finish_reasons=response.finish_reasons,
+            output_tokens=response.output_tokens,
+        )
+
     # Single LLM call
     trace_id = generate_nanoid()
     llm_start = time.perf_counter()
@@ -272,6 +313,7 @@ async def process_representation_tasks_batch(
         max_input_tokens=settings.DERIVER.MAX_INPUT_TOKENS,
         enable_retry=True,
         retry_attempts=3,
+        validate_response=refuse_degraded_empty,
         trace_name="minimal_deriver",
         telemetry=LLMTelemetryContext(
             workspace_name=latest_message.workspace_name,
@@ -301,12 +343,11 @@ async def process_representation_tasks_batch(
             component=DeriverComponents.OUTPUT_TOTAL.value,
         )
 
-    message_ids = [m.id for m in messages if m.peer_name == observed]
-
     # Convert to Representation and save
     observations = Representation.from_prompt_representation(
         response.content,
         message_ids,
+        prompt_message_ids,
         latest_message.session_name,
         latest_message.created_at,
     )
@@ -316,11 +357,14 @@ async def process_representation_tasks_batch(
     save_errors: list[tuple[str, Exception]] = []
     if observations.is_empty() or not message_ids:
         logger.debug(
-            "Deriver generated zero observations for messages %s:%s in %s/%s",
+            "Deriver generated zero observations for messages %s:%s in %s/%s! "
+            + "(finish_reasons=%s, output_tokens=%d)",
             earliest_message.id,
             latest_message.id,
             latest_message.workspace_name,
             latest_message.session_name,
+            response.finish_reasons,
+            response.output_tokens,
         )
     else:
         # Save to all observer collections
@@ -482,3 +526,6 @@ async def process_representation_tasks_batch(
             f"save_representation failed for all {len(save_errors)} observer(s): "
             + details
         ) from save_errors[0][1]
+    return {
+        observer: f"{exc.__class__.__name__}: {exc}" for observer, exc in save_errors
+    }

@@ -1,6 +1,10 @@
 from .collection import (
     get_collection,
+    get_collection_internal_metadata_value,
     get_or_create_collection,
+    invalidate_collection_cache,
+    merge_collection_internal_metadata_value,
+    merge_observer_collections_internal_metadata_value,
     update_collection_internal_metadata,
 )
 from .deriver import (
@@ -18,6 +22,7 @@ from .display_name import (
 )
 from .document import (
     CreateDocumentsResult,
+    DocumentLevelSummary,
     create_documents,
     create_observations,
     delete_document,
@@ -28,10 +33,22 @@ from .document import (
     get_child_observations,
     get_documents_by_ids,
     get_documents_with_filters,
+    get_explicit_sessions,
     query_documents,
     query_documents_most_derived,
     query_documents_recent,
+    query_explicit_documents_after,
     query_external_vector_document_ids,
+    soft_delete_session_explicit_documents,
+    summarize_documents_by_level,
+)
+from .dream_history import (
+    DreamHistoryTarget,
+    close_run,
+    get_run_detail,
+    list_runs_stmt,
+    open_run,
+    prune_dream_history,
 )
 from .knowledge import (
     KnowledgePatch,
@@ -73,6 +90,7 @@ from .peer import (
 from .peer_card import (
     PROFILE_LABEL,
     get_peer_card,
+    get_peer_card_for_update,
     get_peer_profile,
     set_peer_card,
     set_peer_profile,
@@ -133,16 +151,29 @@ from .workspace import (
     get_workspace_stats,
     update_workspace,
 )
+from .write_receipt import get_receipt
 
 __all__ = [
     "get_workspace_stats",
     "get_active_peers",
     "WorkspaceStats",
     "ActivePeer",
+    # Dream history
+    "DreamHistoryTarget",
+    "close_run",
+    "get_run_detail",
+    "list_runs_stmt",
+    "open_run",
+    "prune_dream_history",
     # Collection
     "get_collection",
     "get_or_create_collection",
     "update_collection_internal_metadata",
+    "get_collection_internal_metadata_value",
+    "invalidate_collection_cache",
+    "merge_collection_internal_metadata_value",
+    "merge_observer_collections_internal_metadata_value",
+    "soft_delete_session_explicit_documents",
     # Deriver
     "get_deriver_metrics",
     "get_deriver_status",
@@ -156,9 +187,13 @@ __all__ = [
     "get_child_observations",
     "get_documents_by_ids",
     "get_documents_with_filters",
+    "get_explicit_sessions",
     "query_documents",
     "query_documents_most_derived",
     "query_documents_recent",
+    "query_explicit_documents_after",
+    "summarize_documents_by_level",
+    "DocumentLevelSummary",
     "query_external_vector_document_ids",
     "delete_document",
     "delete_document_by_id",
@@ -185,6 +220,7 @@ __all__ = [
     "get_sessions_for_peer",
     # Peer Card
     "get_peer_card",
+    "get_peer_card_for_update",
     "set_peer_card",
     # Peer Profile（长期印象压缩）
     "PROFILE_LABEL",
@@ -209,6 +245,7 @@ __all__ = [
     "SessionDeletionResult",
     "get_sessions",
     "get_or_create_session",
+    "get_receipt",
     "get_session",
     "update_session",
     "delete_session",

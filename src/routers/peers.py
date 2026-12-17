@@ -207,7 +207,23 @@ async def get_sessions_for_peer(
     reverse: bool = Query(False, description="Whether to reverse the order of results"),
     db: AsyncSession = read_db,
 ):
-    """Get all Sessions for a Peer, paginated with optional filters."""
+    """Get all Sessions for a Peer, paginated with optional filters.
+
+    Returns 422 if the peer is a scope; list a scope's sessions with
+    `POST /workspaces/{workspace_id}/scopes/{scope_id}/sessions/list` instead.
+    """
+    # Scope peers are hidden wherever peers are listed, so their name is refused
+    # here too and the scopes facade is the way in. Flag-based: a reserved name
+    # that does not exist lists no sessions, as any absent peer does, and a
+    # legacy peer merely occupying the namespace keeps its sessions.
+    if is_scope_peer_name(peer_id):
+        await crud.reject_scope_peers(
+            db,
+            workspace_id,
+            [peer_id],
+            action="List a scope's sessions through the scopes routes instead.",
+        )
+
     filter_param = None
 
     if options and hasattr(options, "filters"):
@@ -487,6 +503,11 @@ async def get_representation(
         embedding: list[float] | None = None
         if options.search_query:
             try:
+                # Truncate oversized user queries instead of dropping semantic
+                # search; embed() stays strict so agent queries still fail.
+                options.search_query = embedding_client.truncate_to_token_limit(
+                    options.search_query
+                )
                 with embedding_call_purpose(
                     EmbeddingCallPurpose.SEARCH_MEMORY.value,
                     workspace_name=workspace_id,
@@ -584,7 +605,28 @@ async def get_peer_card(
 
     Returns the peer card that the observer peer has for the target peer if it exists.
     If no target is specified, returns the observer's own peer card.
+
+    Returns 422 if the observer or the target is a scope; read a peer's card
+    from a scope's perspective with the `scope` option on session context.
     """
+    # Same guard as peer context, which returns this card alongside the
+    # representation: scope peers are hidden wherever peers are named, and the
+    # `scope` option is the way to read from a scope's perspective. Strict
+    # variant, so a reserved name that does not exist yet is refused too.
+    scope_candidates = [
+        n for n in (peer_id, target) if n is not None and is_scope_peer_name(n)
+    ]
+    if scope_candidates:
+        await crud.reject_scope_observed(
+            db,
+            workspace_id,
+            scope_candidates,
+            action=(
+                "Read a scoped peer card with the `scope` option on session "
+                "context instead."
+            ),
+        )
+
     # If no target specified, get the observer's own card
     observed = target if target is not None else peer_id
 
@@ -616,7 +658,9 @@ async def set_peer_card(
     """Set a peer card for a specific peer relationship.
 
     Sets the peer card that the observer peer has for the target peer.
-    If no target is specified, sets the observer's own peer card.
+    If no target is specified, sets the observer's own peer card. The cards
+    dreams recorded for this pair in Representation History are deleted, so
+    text the new card replaces is no longer readable there.
     """
     # If no target specified, set the observer's own card
     observed = target if target is not None else peer_id
@@ -631,6 +675,7 @@ async def set_peer_card(
         peer_card=peer_card_data.peer_card,
         observer=peer_id,
         observed=observed,
+        erase_history=True,
     )
 
     return schemas.PeerCardResponse(peer_card=peer_card_data.peer_card)
@@ -722,6 +767,9 @@ async def get_peer_context(
                     parent_category="api",
                 ),
             ):
+                # Truncate oversized user queries instead of dropping semantic
+                # search; embed() stays strict so agent queries still fail.
+                search_query = embedding_client.truncate_to_token_limit(search_query)
                 embedding = await embedding_client.embed(search_query)
 
         # Get the working representation
@@ -730,7 +778,9 @@ async def get_peer_context(
             observer=peer_id,
             observed=observed,
             session_allowlist=None,  # Peer context is global, not session-scoped
-            include_semantic_query=search_query,
+            # Semantic search only with an embedding; otherwise the downstream
+            # fallback re-embeds a query that already failed.
+            include_semantic_query=search_query if embedding is not None else None,
             embedding=embedding,
             semantic_search_top_k=search_top_k,
             semantic_search_max_distance=search_max_distance,

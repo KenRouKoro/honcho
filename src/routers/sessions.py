@@ -733,6 +733,43 @@ async def get_session_peers(
 
 
 @router.get(
+    "/{session_id}/receipts/{receipt_id}",
+    response_model=schemas.WriteReceipt,
+    dependencies=[
+        Depends(
+            require_auth(
+                workspace_name="workspace_id",
+                session_name="session_id",
+                allow_member_read=True,
+            )
+        )
+    ],
+)
+async def get_receipt(
+    workspace_id: str = Path(...),
+    session_id: str = Path(...),
+    receipt_id: str = Path(..., max_length=64),
+    db: AsyncSession = read_db,
+):
+    """Get the write receipt of a message write: what its background work
+    covers, and how each part ended.
+
+    A write's response carries the receipt's id on each message it created
+    (`receipt_id`). `status` is `pending` until every part of the work has
+    ended, then `applied`, or `failed` if any part failed; `applied` means
+    stored, not necessarily searchable yet. A receipt of a deleted session
+    reads `erased`. Receipts are deleted some days after their write
+    (`DERIVER_RECEIPT_RETENTION_SECONDS`), and then read as 404.
+    """
+    return await crud.get_receipt(
+        db,
+        workspace_name=workspace_id,
+        session_name=session_id,
+        receipt_id=receipt_id,
+    )
+
+
+@router.get(
     "/{session_id}/context",
     response_model=schemas.SessionContext,
 )
@@ -980,6 +1017,10 @@ async def get_session_context(
     # Pre-compute embedding outside the DB session (best-effort)
     embedding: list[float] | None = None
     if search_query:
+        # Return any connection the checks above checked out (scope resolution,
+        # allowlist membership) before the external call. The session stays
+        # usable: its next query checks out a fresh connection.
+        await db.close()
         with (
             suppress(Exception),
             embedding_call_purpose(
@@ -988,6 +1029,9 @@ async def get_session_context(
                 parent_category="api",
             ),
         ):
+            # Truncate oversized user queries instead of dropping semantic
+            # search; embed() stays strict so agent queries still fail.
+            search_query = embedding_client.truncate_to_token_limit(search_query)
             embedding = await embedding_client.embed(search_query)
 
     # The allowlist recall must respect, whichever way the caller expressed it.
@@ -1005,7 +1049,9 @@ async def get_session_context(
     representation = await _get_working_representation_task(
         db,
         workspace_id,
-        search_query,
+        # Semantic search only with an embedding; otherwise the downstream
+        # fallback would re-embed while holding this request's DB session.
+        search_query if embedding is not None else None,
         observer=observer,
         observed=observed,
         session_allowlist=effective_allowlist,

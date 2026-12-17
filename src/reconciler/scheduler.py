@@ -22,7 +22,13 @@ from src.config import settings
 from src.dependencies import tracked_db
 from src.dreamer.dream_due import enqueue_due_dreams
 from src.models import QueueItem
-from src.reconciler.sync_vectors import record_pending_embeddings_backlog
+from src.reconciler.backfill_document_sources import (
+    has_pending_document_sources,
+)
+from src.reconciler.sync_vectors import (
+    has_pending_work,
+    record_pending_embeddings_backlog,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -37,6 +43,7 @@ class ReconcilerTask(BaseModel):
 
 # Task intervals
 QUEUE_CLEANUP_INTERVAL_SECONDS = 12 * 3600  # 12 hours
+DREAM_HISTORY_PRUNE_INTERVAL_SECONDS = 12 * 3600  # 12 hours
 
 # Task registry - add new tasks here
 RECONCILER_TASKS: dict[str, ReconcilerTask] = {
@@ -49,6 +56,16 @@ RECONCILER_TASKS: dict[str, ReconcilerTask] = {
         name="cleanup_queue",
         work_unit_key="reconciler:cleanup_queue",
         interval_seconds=QUEUE_CLEANUP_INTERVAL_SECONDS,
+    ),
+    "backfill_document_sources": ReconcilerTask(
+        name="backfill_document_sources",
+        work_unit_key="reconciler:backfill_document_sources",
+        interval_seconds=settings.VECTOR_STORE.RECONCILIATION_INTERVAL_SECONDS,
+    ),
+    "prune_dream_history": ReconcilerTask(
+        name="prune_dream_history",
+        work_unit_key="reconciler:prune_dream_history",
+        interval_seconds=DREAM_HISTORY_PRUNE_INTERVAL_SECONDS,
     ),
 }
 
@@ -277,6 +294,17 @@ class ReconcilerScheduler:
                 logger.debug(
                     "Task %s already pending in queue, skipping enqueue", task.name
                 )
+                return False
+
+            if task.name == "sync_vectors" and not await has_pending_work(db):
+                logger.debug("Task %s has nothing to do, skipping enqueue", task.name)
+                return False
+
+            if (
+                task.name == "backfill_document_sources"
+                and not await has_pending_document_sources(db)
+            ):
+                logger.debug("Task %s has nothing to do, skipping enqueue", task.name)
                 return False
 
             # Enqueue the task using ORM

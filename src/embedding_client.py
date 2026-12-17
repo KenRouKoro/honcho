@@ -280,7 +280,7 @@ class _EmbeddingClient:
             )
 
     async def embed(self, query: str) -> list[float]:
-        token_count = len(self.encoding.encode(query))
+        token_count = len(self.encoding.encode(query, disallowed_special=()))
 
         if token_count > self.max_embedding_tokens:
             raise EmbeddingTokenLimitError(
@@ -332,19 +332,19 @@ class _EmbeddingClient:
             fn=_call_openai,
         )
 
-    def _truncate_to_token_limit(self, text: str) -> tuple[str, int]:
+    def truncate_to_token_limit(self, text: str) -> tuple[str, int]:
         """Return a prefix of `text` whose re-encoded token count fits the cap.
 
         Decode/re-encode after slicing: BPE boundaries can re-expand past the cap.
         """
-        token_ids = self.encoding.encode(text)
+        token_ids = self.encoding.encode(text, disallowed_special=())
         keep = self.max_embedding_tokens
         while len(token_ids) > self.max_embedding_tokens:
             keep = min(keep, len(token_ids) - 1)
             if keep < 1:
                 return "", 0
             text = self.encoding.decode(token_ids[:keep])
-            token_ids = self.encoding.encode(text)
+            token_ids = self.encoding.encode(text, disallowed_special=())
             keep -= 1
         return text, len(token_ids)
 
@@ -379,11 +379,11 @@ class _EmbeddingClient:
         prepared_texts: list[str] = []
         token_counts: list[int] = []
         for idx, text in enumerate(texts):
-            token_ids = self.encoding.encode(text)
+            token_ids = self.encoding.encode(text, disallowed_special=())
             if len(token_ids) > self.max_embedding_tokens:
                 if on_oversize == "truncate":
                     original_count = len(token_ids)
-                    text, tokens = self._truncate_to_token_limit(text)
+                    text, tokens = self.truncate_to_token_limit(text)
                     logger.warning(
                         "truncated oversize embedding input at idx %d: %d->%d tokens",
                         idx,
@@ -474,7 +474,7 @@ class _EmbeddingClient:
         """
         out: dict[str, list[tuple[str, int]]] = {}
         for text_id, text in id_resource_dict.items():
-            tokens = self.encoding.encode(text)
+            tokens = self.encoding.encode(text, disallowed_special=())
             if len(tokens) > self.max_embedding_tokens:
                 out[text_id] = _chunk_text_with_tokens(
                     text, tokens, self.max_embedding_tokens, self.encoding
@@ -759,6 +759,10 @@ class EmbeddingClient:
     def prepare_chunks(self, id_resource_dict: dict[str, str]) -> dict[str, list[str]]:
         """Chunk texts using the same rules as `batch_embed` (no network)."""
         return self._get_client().prepare_chunks(id_resource_dict)
+
+    def truncate_to_token_limit(self, text: str) -> str:
+        """Truncate text to the embedding token cap (no network)."""
+        return self._get_client().truncate_to_token_limit(text)[0]
 
     async def batch_embed(
         self, id_resource_dict: dict[str, str]

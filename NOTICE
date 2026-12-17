@@ -25,7 +25,9 @@ the upstream documentation describe the original project, not this fork.
 
 ## Modifications
 
-All changes made in this fork relative to the fork point above are
+This fork also includes selected changes from Plastic Labs through upstream
+commit `cc20f6964ff6f527fc9840cc3e943330854cf23f`. Those changes retain
+their upstream copyright and license. Fork-specific changes are
 Copyright (c) 2026 koro and are likewise licensed under `AGPL-3.0-only`, as
 required by the upstream license. Section 5(a) of the AGPL asks modified files
 to carry prominent notices stating that they were changed and the date. Because
@@ -34,6 +36,14 @@ listed below with its last-modification date, which records the changes for the
 whole repository in one place.
 
 Functional summary of the changes:
+
+- **Memory provenance and dreams** — link conclusions to source messages and
+  premises, record dream changes, search eligible sessions, and carry bounded
+  working notes between runs. Peer cards support incremental edits and rebuilds.
+- **Write reliability** — commit message batches with queued work and receipts,
+  preserve successful summary tiers on retry, and coordinate scope removal,
+  deletion and receipt cleanup. Preserve the fork's knowledge tables and
+  single-process runtime through four incremental migrations.
 
 - **Identity and display names** — observe peers as `display name (stable id)`
   built from QQ group cards stored in `session_peers`, with a per-session
@@ -75,68 +85,168 @@ licenses continue to apply to them only:
 | --- | --- | --- |
 | `.env.template` | modified | 2026-10-10 |
 | `CHANGELOG.md` | modified | 2026-10-09 |
-| `README.md` | modified | 2026-10-09 |
+| `README.md` | modified | 2026-12-18 |
+| `config.toml.example` | modified | 2026-12-18 |
 | `docs/v3/contributing/self-hosting.mdx` | modified | 2026-10-09 |
+| `migrations/versions/920fda077c7e_add_write_receipts.py` | new | 2026-12-18 |
+| `migrations/versions/a7c3e9f1b2d4_add_document_sources_table.py` | new | 2026-12-18 |
+| `migrations/versions/a7e3c1d9f2b4_add_dream_history_tables.py` | new | 2026-12-18 |
+| `migrations/versions/c4d8e2f6a1b3_add_conclusion_source_messages_table.py` | new | 2026-12-18 |
 | `migrations/versions/c8b2f4a1d9e3_add_knowledge_entries.py` | new | 2026-10-28 |
 | `pyproject.toml` | modified | 2026-09-07 |
-| `src/config.py` | modified | 2026-10-10 |
-| `src/crud/__init__.py` | modified | 2026-10-28 |
+| `src/config.py` | modified | 2026-12-18 |
+| `src/crud/__init__.py` | modified | 2026-12-18 |
+| `src/crud/collection.py` | modified | 2026-12-18 |
+| `src/crud/deriver.py` | modified | 2026-12-18 |
 | `src/crud/display_name.py` | new | 2026-10-10 |
+| `src/crud/document.py` | modified | 2026-12-18 |
+| `src/crud/dream_history.py` | new | 2026-12-18 |
 | `src/crud/knowledge.py` | new | 2026-10-28 |
-| `src/crud/peer_card.py` | modified | 2026-10-09 |
-| `src/crud/representation.py` | modified | 2026-10-09 |
+| `src/crud/message.py` | modified | 2026-12-18 |
+| `src/crud/peer.py` | modified | 2026-12-18 |
+| `src/crud/peer_card.py` | modified | 2026-12-18 |
+| `src/crud/representation.py` | modified | 2026-12-18 |
+| `src/crud/session.py` | modified | 2026-12-18 |
 | `src/crud/session_profile.py` | new | 2026-10-09 |
 | `src/crud/session_stats.py` | new | 2026-10-10 |
+| `src/crud/workspace.py` | modified | 2026-12-18 |
+| `src/crud/write_receipt.py` | new | 2026-12-18 |
 | `src/deriver/__main__.py` | modified | 2026-09-07 |
-| `src/deriver/consumer.py` | modified | 2026-10-09 |
-| `src/deriver/deriver.py` | modified | 2026-10-10 |
-| `src/deriver/prompts.py` | modified | 2026-10-10 |
-| `src/deriver/queue_manager.py` | modified | 2026-10-09 |
+| `src/deriver/consumer.py` | modified | 2026-12-18 |
+| `src/deriver/deriver.py` | modified | 2026-12-18 |
+| `src/deriver/enqueue.py` | modified | 2026-12-18 |
+| `src/deriver/prompts.py` | modified | 2026-12-18 |
+| `src/deriver/queue_manager.py` | modified | 2026-12-18 |
 | `src/deriver/runner.py` | new | 2026-10-09 |
+| `src/deriver/scope_backfill.py` | modified | 2026-12-18 |
 | `src/dialectic/core.py` | modified | 2026-10-09 |
 | `src/dialectic/prompts.py` | modified | 2026-10-09 |
 | `src/dialectic/workspace.py` | modified | 2026-10-09 |
-| `src/dreamer/dream_scheduler.py` | modified | 2026-10-10 |
-| `src/dreamer/orchestrator.py` | modified | 2026-10-09 |
+| `src/dreamer/dream_due.py` | modified | 2026-12-18 |
+| `src/dreamer/dream_scheduler.py` | modified | 2026-12-18 |
+| `src/dreamer/orchestrator.py` | modified | 2026-12-18 |
 | `src/dreamer/profile.py` | new | 2026-10-09 |
 | `src/dreamer/session_profile.py` | new | 2026-10-10 |
-| `src/dreamer/specialists.py` | modified | 2026-10-10 |
-| `src/exceptions.py` | modified | 2026-10-28 |
+| `src/dreamer/specialists.py` | modified | 2026-12-18 |
+| `src/dreamer/working_memory.py` | new | 2026-12-18 |
+| `src/embedding_client.py` | modified | 2026-12-18 |
+| `src/exceptions.py` | modified | 2026-12-18 |
+| `src/llm/__init__.py` | modified | 2026-12-18 |
+| `src/llm/api.py` | modified | 2026-12-18 |
+| `src/llm/backends/anthropic.py` | modified | 2026-12-18 |
+| `src/llm/backends/gemini.py` | modified | 2026-12-18 |
+| `src/llm/backends/openai.py` | modified | 2026-12-18 |
+| `src/llm/conversation.py` | modified | 2026-12-18 |
+| `src/llm/structured_output.py` | modified | 2026-12-18 |
+| `src/llm/tool_loop.py` | modified | 2026-12-18 |
+| `src/llm/types.py` | modified | 2026-12-18 |
 | `src/loop.py` | new | 2026-10-09 |
-| `src/main.py` | modified | 2026-10-28 |
-| `src/models.py` | modified | 2026-10-28 |
+| `src/main.py` | modified | 2026-12-18 |
+| `src/models.py` | modified | 2026-12-18 |
+| `src/reconciler/backfill_document_sources.py` | new | 2026-12-18 |
+| `src/reconciler/queue_cleanup.py` | modified | 2026-12-18 |
+| `src/reconciler/scheduler.py` | modified | 2026-12-18 |
+| `src/reconciler/sync_vectors.py` | modified | 2026-12-18 |
+| `src/routers/conclusions.py` | modified | 2026-12-18 |
+| `src/routers/dreams.py` | new | 2026-12-18 |
 | `src/routers/knowledge.py` | new | 2026-10-28 |
-| `src/routers/sessions.py` | modified | 2026-10-09 |
+| `src/routers/messages.py` | modified | 2026-12-18 |
+| `src/routers/peers.py` | modified | 2026-12-18 |
+| `src/routers/sessions.py` | modified | 2026-12-18 |
 | `src/run.py` | new | 2026-10-09 |
-| `src/schemas/__init__.py` | modified | 2026-10-28 |
-| `src/schemas/api.py` | modified | 2026-10-10 |
-| `src/schemas/internal.py` | modified | 2026-10-09 |
+| `src/schemas/__init__.py` | modified | 2026-12-18 |
+| `src/schemas/api.py` | modified | 2026-12-18 |
+| `src/schemas/internal.py` | modified | 2026-12-18 |
 | `src/schemas/knowledge.py` | new | 2026-10-28 |
+| `src/telemetry/events/agent.py` | modified | 2026-12-18 |
 | `src/telemetry/events/api.py` | modified | 2026-10-09 |
+| `src/telemetry/events/dream.py` | modified | 2026-12-18 |
 | `src/telemetry/events/llm.py` | modified | 2026-10-28 |
 | `src/telemetry/metrics_collector.py` | modified | 2026-10-09 |
+| `src/telemetry/prometheus/metrics.py` | modified | 2026-12-18 |
 | `src/telemetry/reasoning_traces.py` | modified | 2026-09-07 |
-| `src/utils/agent_tools.py` | modified | 2026-10-10 |
-| `src/utils/representation.py` | modified | 2026-10-09 |
-| `src/utils/summarizer.py` | modified | 2026-10-09 |
+| `src/utils/agent_tools.py` | modified | 2026-12-18 |
+| `src/utils/filter.py` | modified | 2026-12-18 |
+| `src/utils/memory_brief.py` | new | 2026-12-18 |
+| `src/utils/queue_payload.py` | modified | 2026-12-18 |
+| `src/utils/representation.py` | modified | 2026-12-18 |
+| `src/utils/retryable_errors.py` | modified | 2026-12-18 |
+| `src/utils/sanitization.py` | modified | 2026-12-18 |
+| `src/utils/summarizer.py` | modified | 2026-12-18 |
+| `src/utils/tokens.py` | modified | 2026-12-18 |
 | `start.ps1` | new | 2026-10-09 |
-| `tests/conftest.py` | modified | 2026-10-09 |
+| `tests/conftest.py` | modified | 2026-12-18 |
+| `tests/crud/test_conclusion_source_messages.py` | new | 2026-12-18 |
+| `tests/crud/test_dream_history.py` | new | 2026-12-18 |
+| `tests/crud/test_dream_history_lock_order.py` | new | 2026-12-18 |
 | `tests/crud/test_knowledge.py` | new | 2026-10-28 |
+| `tests/crud/test_peer_card.py` | modified | 2026-12-18 |
+| `tests/crud/test_representation_manager.py` | modified | 2026-12-18 |
+| `tests/deriver/test_deriver_processing.py` | modified | 2026-12-18 |
 | `tests/deriver/test_display_names.py` | new | 2026-10-10 |
-| `tests/dreamer/test_card_refresh.py` | modified | 2026-10-10 |
+| `tests/deriver/test_queue_processing.py` | modified | 2026-12-18 |
+| `tests/deriver/test_queue_write_lock_policy.py` | new | 2026-12-18 |
+| `tests/deriver/test_representation_crud.py` | modified | 2026-12-18 |
+| `tests/deriver/test_scope_backfill.py` | modified | 2026-12-18 |
+| `tests/deriver/test_work_unit_lifecycle.py` | new | 2026-12-18 |
+| `tests/deriver/test_write_receipts.py` | new | 2026-12-18 |
+| `tests/dreamer/test_card_refresh.py` | modified | 2026-12-18 |
+| `tests/dreamer/test_cursor_advance.py` | new | 2026-12-18 |
+| `tests/dreamer/test_dream_due.py` | modified | 2026-12-18 |
+| `tests/dreamer/test_dream_history_wiring.py` | new | 2026-12-18 |
+| `tests/dreamer/test_dream_message_scope.py` | new | 2026-12-18 |
 | `tests/dreamer/test_dream_scheduler.py` | modified | 2026-10-10 |
-| `tests/dreamer/test_dreamer_integration.py` | modified | 2026-10-09 |
-| `tests/dreamer/test_model_config_usage.py` | modified | 2026-10-09 |
+| `tests/dreamer/test_dreamer_integration.py` | modified | 2026-12-18 |
+| `tests/dreamer/test_model_config_usage.py` | modified | 2026-12-18 |
+| `tests/dreamer/test_notes.py` | new | 2026-12-18 |
 | `tests/dreamer/test_profile_compression.py` | new | 2026-10-09 |
 | `tests/dreamer/test_session_profile.py` | new | 2026-10-10 |
+| `tests/dreamer/test_specialist_brief.py` | new | 2026-12-18 |
+| `tests/dreamer/test_specialist_iteration_limits.py` | new | 2026-12-18 |
+| `tests/dreamer/test_work_list.py` | new | 2026-12-18 |
+| `tests/dreamer/test_write_window.py` | new | 2026-12-18 |
+| `tests/integration/test_enqueue.py` | modified | 2026-12-18 |
+| `tests/integration/test_representation.py` | modified | 2026-12-18 |
+| `tests/integration/test_token_metrics.py` | modified | 2026-12-18 |
 | `tests/llm/test_agent_tool_schemas.py` | modified | 2026-10-10 |
-| `tests/llm/test_model_config.py` | modified | 2026-10-09 |
+| `tests/llm/test_backends/test_anthropic.py` | modified | 2026-12-18 |
+| `tests/llm/test_backends/test_gemini.py` | modified | 2026-12-18 |
+| `tests/llm/test_backends/test_openai.py` | modified | 2026-12-18 |
+| `tests/llm/test_conversation.py` | modified | 2026-12-18 |
+| `tests/llm/test_embedding_client.py` | modified | 2026-12-18 |
+| `tests/llm/test_model_config.py` | modified | 2026-12-18 |
+| `tests/llm/test_structured_output.py` | new | 2026-12-18 |
+| `tests/llm/test_tokenizer_content_properties.py` | new | 2026-12-18 |
+| `tests/llm/test_tool_loop_budget.py` | new | 2026-12-18 |
+| `tests/llm/test_validate_response.py` | new | 2026-12-18 |
+| `tests/reconciler/test_backfill_document_sources.py` | new | 2026-12-18 |
+| `tests/routes/test_auth_route_policy.py` | modified | 2026-12-18 |
+| `tests/routes/test_conclusions.py` | modified | 2026-12-18 |
+| `tests/routes/test_dreams.py` | new | 2026-12-18 |
 | `tests/routes/test_knowledge.py` | new | 2026-10-28 |
+| `tests/routes/test_message_enqueue.py` | new | 2026-12-18 |
+| `tests/routes/test_messages.py` | modified | 2026-12-18 |
+| `tests/routes/test_peers.py` | modified | 2026-12-18 |
+| `tests/routes/test_queue_status.py` | modified | 2026-12-18 |
+| `tests/routes/test_scope_hidden_lists.py` | new | 2026-12-18 |
+| `tests/routes/test_scope_reads.py` | modified | 2026-12-18 |
+| `tests/routes/test_scope_route_policy.py` | modified | 2026-12-18 |
+| `tests/routes/test_scopes.py` | modified | 2026-12-18 |
 | `tests/routes/test_session_context_profile.py` | new | 2026-10-09 |
+| `tests/routes/test_session_context_summary.py` | modified | 2026-12-18 |
+| `tests/telemetry/test_metric_zero_init.py` | modified | 2026-12-18 |
 | `tests/test_dialectic_prompts.py` | modified | 2026-10-09 |
+| `tests/tokenizer_strategies.py` | new | 2026-12-18 |
 | `tests/unified/test_schema.py` | modified | 2026-10-09 |
-| `tests/utils/test_agent_tools.py` | modified | 2026-10-10 |
+| `tests/utils/test_agent_tools.py` | modified | 2026-12-18 |
+| `tests/utils/test_filter.py` | modified | 2026-12-18 |
+| `tests/utils/test_length_finish_reason.py` | modified | 2026-12-18 |
+| `tests/utils/test_memory_brief.py` | new | 2026-12-18 |
 | `tests/utils/test_representation_rendering.py` | new | 2026-10-09 |
+| `tests/utils/test_retryable_errors.py` | modified | 2026-12-18 |
+| `tests/utils/test_sanitization.py` | modified | 2026-12-18 |
+| `tests/utils/test_summarizer.py` | modified | 2026-12-18 |
+| `tests/utils/test_summarizer_input_budget.py` | new | 2026-12-18 |
 | `uv.lock` | modified | 2026-09-07 |
 
 ## Corresponding source (AGPL-3.0 §13)

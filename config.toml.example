@@ -88,6 +88,8 @@ model = "text-embedding-3-small"
 # Deriver settings
 [deriver]
 ENABLED = true
+# Receipts expire independently of the work they track.
+RECEIPT_RETENTION_SECONDS = 518400
 WORKERS = 1
 POLLING_SLEEP_INTERVAL_SECONDS = 1.0
 # Adaptive polling: when idle/erroring, the sleep interval grows from
@@ -203,6 +205,7 @@ model = "gpt-5.4-mini"
 # Summary settings
 [summary]
 ENABLED = true
+MAX_INPUT_TOKENS = 100000
 MESSAGES_PER_SHORT_SUMMARY = 20
 MESSAGES_PER_LONG_SUMMARY = 60
 MAX_TOKENS_SHORT = 1000
@@ -221,6 +224,17 @@ model = "gpt-5.4-mini"
 # Dream settings
 [dream]
 ENABLED = true
+# History can contain removed conclusions and earlier peer cards.
+HISTORY_ENABLED = true
+# Unset keeps history without a time limit. Pruning retains live provenance.
+# HISTORY_RETENTION_DAYS = 30
+NOTES_MAX_TOKENS = 3000
+BRIEF_MAX_NEW_CONCLUSIONS = 50
+BRIEF_MAX_NEW_CONCLUSION_TOKENS = 8000
+DEDUCTION_MAX_TOOL_ITERATIONS = 12
+INDUCTION_MAX_TOOL_ITERATIONS = 10
+# Unset reserves about 15% of each specialist's tool iterations for writes.
+# WRITE_WINDOW_ITERATIONS = 2
 DOCUMENT_THRESHOLD = 50
 IDLE_TIMEOUT_MINUTES = 60
 MIN_HOURS_BETWEEN_DREAMS = 8

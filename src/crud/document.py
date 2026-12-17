@@ -6,7 +6,7 @@ from enum import Enum
 from logging import getLogger
 from typing import Any, Literal, cast
 
-from sqlalchemy import delete, select, update
+from sqlalchemy import delete, literal, or_, select, tuple_, update
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.exc import DBAPIError, IntegrityError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -16,7 +16,19 @@ from sqlalchemy.sql.functions import func
 from src import models, schemas
 from src.config import settings
 from src.crud.collection import get_or_create_collection
-from src.crud.peer import get_peer, reject_scope_observed
+from src.crud.dream_history import (
+    CreatedConclusion,
+    DreamHistoryTarget,
+    RemovedConclusion,
+    erase_conclusion_history,
+    record_created,
+    record_removed,
+)
+from src.crud.peer import (
+    exclude_scope_observers,
+    get_peer,
+    reject_scope_observed,
+)
 from src.crud.session import get_session
 from src.dependencies import tracked_db
 from src.embedding_client import EmbeddingTokenLimitError, embedding_client
@@ -33,6 +45,46 @@ from src.vector_store import (
 )
 
 logger = getLogger(__name__)
+
+
+def build_source_links(
+    source_ids: list[str] | None, workspace_name: str
+) -> list[models.DocumentSource]:
+    """Convert an LLM-provided source_ids list to DocumentSource rows.
+
+    Dedupes (the PK is (derived_id, source_id)) and drops entries that are
+    not shaped like document IDs — the model occasionally emits timestamps
+    or numeric refs under schema pressure.
+    """
+    if not source_ids:
+        return []
+    return [
+        models.DocumentSource(source_id=sid, position=i, workspace_name=workspace_name)
+        for i, sid in enumerate(dict.fromkeys(source_ids))
+        if models.SOURCE_ID_RE.match(sid)
+    ]
+
+
+def build_source_message_links(
+    message_ids: list[str] | None, workspace_name: str
+) -> list[models.ConclusionSourceMessage]:
+    """Convert cited message public ids to ConclusionSourceMessage rows, deduped."""
+    if not message_ids:
+        return []
+    return [
+        models.ConclusionSourceMessage(
+            message_id=mid, position=i, workspace_name=workspace_name
+        )
+        for i, mid in enumerate(dict.fromkeys(message_ids))
+        if models.SOURCE_ID_RE.match(mid)
+    ]
+
+
+def _merge_citations(
+    first: list[str] | None, incoming: list[str] | None
+) -> list[str] | None:
+    """Union two citation lists, keeping first-seen order; None when both empty."""
+    return list(dict.fromkeys([*(first or []), *(incoming or [])])) or None
 
 
 def get_all_documents(
@@ -93,7 +145,8 @@ def get_documents_with_filters(
     Get all documents using custom filters.
 
     Returns a Select query for pagination support via apaginate().
-    Results are ordered by created_at timestamp.
+    Results are ordered by created_at timestamp. Documents whose observer is a
+    scope peer are left out (see ``exclude_scope_observers``).
 
     Args:
         workspace_name: Name of the workspace
@@ -108,17 +161,68 @@ def get_documents_with_filters(
         .where(models.Document.workspace_name == workspace_name)
         .where(models.Document.deleted_at.is_(None))  # Exclude soft-deleted
     )
+    stmt = exclude_scope_observers(stmt, models.Document.observer, workspace_name)
 
     # Apply additional filters if provided
     stmt = apply_filter(stmt, models.Document, filters)
 
-    # Order by created_at (newest first by default)
+    # created_at is the transaction timestamp, so documents created in the
+    # same batch share it -- id keeps pagination deterministic.
     if reverse:
-        stmt = stmt.order_by(models.Document.created_at.asc())
+        stmt = stmt.order_by(models.Document.created_at.asc(), models.Document.id.asc())
     else:
-        stmt = stmt.order_by(models.Document.created_at.desc())
+        stmt = stmt.order_by(
+            models.Document.created_at.desc(), models.Document.id.desc()
+        )
 
     return stmt
+
+
+async def get_explicit_sessions(
+    db: AsyncSession,
+    workspace_name: str,
+    *,
+    observer: str,
+    observed: str,
+) -> list[models.Session]:
+    """The live sessions a collection's explicit conclusions came from.
+
+    The deriver formed those under each session's opt-outs, so these are the
+    sessions whose messages already reached this collection.
+
+    Args:
+        db: Database session
+        workspace_name: Name of the workspace
+        observer: The collection's observer
+        observed: The collection's observed peer
+
+    Returns:
+        The sessions, by name.
+    """
+    sources = (
+        select(models.Document.session_name)
+        .where(
+            models.Document.workspace_name == workspace_name,
+            models.Document.deleted_at.is_(None),
+            models.Document.observer == observer,
+            models.Document.observed == observed,
+            models.Document.level == "explicit",
+            models.Document.session_name.is_not(None),
+        )
+        .distinct()
+        .subquery()
+    )
+    stmt = (
+        select(models.Session)
+        .join(sources, models.Session.name == sources.c.session_name)
+        .where(
+            models.Session.is_active.is_(True),
+            models.Session.workspace_name == workspace_name,
+        )
+        .order_by(models.Session.name)
+    )
+    result = await db.execute(stmt)
+    return list(result.scalars())
 
 
 async def query_documents_recent(
@@ -158,6 +262,104 @@ async def query_documents_recent(
 
     result = await db.execute(stmt)
     return result.scalars().all()
+
+
+@dataclass(frozen=True)
+class DocumentLevelSummary:
+    """Live conclusion counts for one observer/observed pair."""
+
+    counts_by_level: dict[str, int]
+    earliest: datetime.datetime | None
+    latest: datetime.datetime | None
+
+
+async def summarize_documents_by_level(
+    db: AsyncSession,
+    workspace_name: str,
+    *,
+    observer: str,
+    observed: str,
+) -> DocumentLevelSummary:
+    """Count live documents per level and the span of their creation times."""
+    stmt = (
+        select(
+            models.Document.level,
+            func.count(models.Document.id),
+            func.min(models.Document.created_at),
+            func.max(models.Document.created_at),
+        )
+        .where(
+            models.Document.workspace_name == workspace_name,
+            models.Document.observer == observer,
+            models.Document.observed == observed,
+            models.Document.deleted_at.is_(None),
+        )
+        .group_by(models.Document.level)
+    )
+    rows = (await db.execute(stmt)).all()
+    counts: dict[str, int] = {}
+    earliest: datetime.datetime | None = None
+    latest: datetime.datetime | None = None
+    for level, count, level_min, level_max in rows:
+        counts[str(level)] = int(count)
+        if level_min is not None and (earliest is None or level_min < earliest):
+            earliest = level_min
+        if level_max is not None and (latest is None or level_max > latest):
+            latest = level_max
+    return DocumentLevelSummary(
+        counts_by_level=counts, earliest=earliest, latest=latest
+    )
+
+
+async def query_explicit_documents_after(
+    db: AsyncSession,
+    workspace_name: str,
+    *,
+    observer: str,
+    observed: str,
+    after: tuple[datetime.datetime, str] | None,
+    since: datetime.datetime | None,
+    limit: int,
+) -> tuple[Sequence[models.Document], int]:
+    """Live explicit documents past a position, oldest first, plus their total.
+
+    `after` is a `(created_at, id)` keyset position; documents strictly past it
+    are returned. Without it, `since` (if given) bounds `created_at` instead.
+    Ordering ends in `id`, so documents sharing a timestamp are neither skipped
+    nor repeated when the caller pages forward from the last one returned.
+
+    `created_at` is the start of the inserting transaction (`now()`), not its
+    commit, so a slow writer can commit a document behind a position a caller
+    has already paged past, and it is never returned. The document is still in
+    memory; it just never appears in a page.
+    """
+    conditions = [
+        models.Document.workspace_name == workspace_name,
+        models.Document.observer == observer,
+        models.Document.observed == observed,
+        models.Document.level == "explicit",
+        models.Document.deleted_at.is_(None),
+    ]
+    if after is not None:
+        conditions.append(
+            tuple_(models.Document.created_at, models.Document.id)
+            > tuple_(literal(after[0]), literal(after[1]))
+        )
+    elif since is not None:
+        conditions.append(models.Document.created_at > since)
+
+    total = int(
+        await db.scalar(select(func.count(models.Document.id)).where(*conditions)) or 0
+    )
+    if total == 0:
+        return [], 0
+    stmt = (
+        select(models.Document)
+        .where(*conditions)
+        .order_by(models.Document.created_at, models.Document.id)
+        .limit(limit)
+    )
+    return (await db.execute(stmt)).scalars().all(), total
 
 
 async def query_documents_most_derived(
@@ -519,6 +721,7 @@ async def create_documents(
     observer: str,
     observed: str,
     deduplicate: bool = False,
+    history: DreamHistoryTarget | None = None,
 ) -> CreateDocumentsResult:
     """
     Create multiple documents with optional duplicate detection.
@@ -534,6 +737,9 @@ async def create_documents(
         observer: Name of the observing peer
         observed: Name of the observed peer
         deduplicate: Enable semantic duplicate detection
+        history: When set, record the created conclusions, and the existing
+            ones that semantic dedup replaced, to this dream run in the same
+            transaction
 
     Returns:
         List of DocumentCreate schemas that were actually inserted (excludes
@@ -626,9 +832,15 @@ async def create_documents(
                 existing_doc,
             )
 
-    # Tracks dedup keys already accepted from this batch so exact
-    # duplicates within a single inference call collapse to one document.
-    seen_in_batch: set[tuple[str, str, str | None]] = set()
+    # First document seen per dedup key, so exact duplicates within a single
+    # inference call collapse to one document. A collapsed duplicate's
+    # citations fold into the first one, and into its pending row if any.
+    first_in_batch: dict[tuple[str, str, str | None], schemas.DocumentCreate] = {}
+    pending_by_key: dict[tuple[str, str, str | None], models.Document] = {}
+    # Existing row id -> the incoming document replacing it, by its dedup key.
+    replaced_by: dict[
+        str, tuple[schemas.DocumentCreate, tuple[str, str, str | None]]
+    ] = {}
     row_ops: list[_DocumentRowOp] = []
     pending_times_derived: dict[str, int] = {}
 
@@ -657,10 +869,21 @@ async def create_documents(
 
             # Exact-match dedup, always on:
             # 1) collapse exact duplicates within this batch (drop silently).
-            if dedup_key in seen_in_batch:
+            first_doc = first_in_batch.get(dedup_key)
+            if first_doc is not None:
                 exact_dup_in_batch_count += 1
+                first_doc.source_message_ids = _merge_citations(
+                    first_doc.source_message_ids, doc.source_message_ids
+                )
+                pending_doc = pending_by_key.get(dedup_key)
+                if pending_doc is not None:
+                    # Same validation as the first insert: a malformed id
+                    # would fail the check constraints and the whole batch.
+                    pending_doc.source_message_links = build_source_message_links(
+                        first_doc.source_message_ids, workspace_name
+                    )
                 continue
-            seen_in_batch.add(dedup_key)
+            first_in_batch[dedup_key] = doc
 
             # 2) drop exact duplicates of an existing live document, recording
             #    the re-derivation as reinforcement on the existing row.
@@ -701,7 +924,13 @@ async def create_documents(
                     )
                     doc.times_derived = max(doc.times_derived, current_td + 1)
                     pending_times_derived[existing_dup.id] = doc.times_derived
+                    # The replacement inherits the replaced row's citations,
+                    # as it inherits its derivation count.
+                    doc.source_message_ids = _merge_citations(
+                        existing_dup.source_message_ids, doc.source_message_ids
+                    )
                     row_ops.append(_DocumentRowOp("replace", existing_dup.id))
+                    replaced_by.setdefault(existing_dup.id, (doc, dedup_key))
                     semantic_dup_replaced_count += 1
                 elif (
                     duplicate_result is SemanticRejectionResult.REJECTED
@@ -729,6 +958,7 @@ async def create_documents(
             )
             honcho_documents.append(new_doc)
             accepted_documents.append(doc)
+            pending_by_key[dedup_key] = new_doc
             if doc.embedding:
                 docs_with_embeddings.append((new_doc, doc.embedding))
 
@@ -748,6 +978,27 @@ async def create_documents(
             )
             continue
 
+    # A reinforce aimed at a row this batch also replaces would land on the
+    # deleted row, or be skipped, depending on op order. Its citations belong
+    # to the replacement.
+    for op in row_ops:
+        if op.kind != "reinforce" or op.fallback_document is None:
+            continue
+        replacement = replaced_by.get(op.document_id)
+        if replacement is None:
+            continue
+        replacement_doc, replacement_key = replacement
+        replacement_doc.source_message_ids = _merge_citations(
+            replacement_doc.source_message_ids,
+            op.fallback_document.source_message_ids,
+        )
+        replacement_row = pending_by_key.get(replacement_key)
+        if replacement_row is not None:
+            replacement_row.source_message_links = build_source_message_links(
+                replacement_doc.source_message_ids, workspace_name
+            )
+
+    replaced_rows: list[models.Document] = []
     try:
         fallback_docs = await _apply_document_row_updates(
             db,
@@ -755,6 +1006,7 @@ async def create_documents(
             workspace_name=workspace_name,
             observer=observer,
             observed=observed,
+            replaced_out=replaced_rows,
         )
         for fallback_doc in fallback_docs:
             new_doc = _document_model_from_create(
@@ -768,6 +1020,18 @@ async def create_documents(
             if fallback_doc.embedding:
                 docs_with_embeddings.append((new_doc, fallback_doc.embedding))
         db.add_all(honcho_documents)
+        if history is not None:
+            await _record_created_history(
+                db,
+                history,
+                workspace_name,
+                created=honcho_documents,
+                replaced=replaced_rows,
+                replaced_by={
+                    old_id: pending_by_key.get(key)
+                    for old_id, (_, key) in replaced_by.items()
+                },
+            )
         # NOTE
         # If the process crashes after this commit but before vector upsert completes,
         # documents will be left in sync_state='pending' with NULL embeddings.
@@ -877,6 +1141,49 @@ async def create_documents(
     )
 
 
+async def soft_delete_session_explicit_documents(
+    db: AsyncSession,
+    workspace_name: str,
+    observer: str,
+    session_name: str,
+) -> dict[str, list[str]]:
+    """Soft-delete one session's live explicit documents in all of `observer`'s collections.
+
+    One statement however many collections the observer has. The rows are
+    locked in id order first, as every multi-row writer of documents must. The
+    lock is `FOR NO KEY UPDATE`, what the UPDATE itself takes, so a concurrent
+    insert whose foreign key names one of these rows doesn't wait. Joins the
+    caller's transaction.
+
+    Returns:
+        The ids soft-deleted, by `observed`.
+    """
+    document = models.Document
+    locked_in_order = (
+        select(document.id)
+        .where(
+            document.workspace_name == workspace_name,
+            document.observer == observer,
+            document.session_name == session_name,
+            document.level == "explicit",
+            document.deleted_at.is_(None),
+        )
+        .order_by(document.id)
+        .with_for_update(key_share=True)
+    )
+    result = await db.execute(
+        update(document)
+        .where(document.id.in_(locked_in_order))
+        .values(deleted_at=func.now())
+        .returning(document.observed, document.id)
+        .execution_options(synchronize_session=False)
+    )
+    by_observed: dict[str, list[str]] = {}
+    for observed, document_id in result.all():
+        by_observed.setdefault(observed, []).append(document_id)
+    return by_observed
+
+
 async def delete_document(
     db: AsyncSession,
     workspace_name: str,
@@ -934,6 +1241,7 @@ async def delete_documents(
     observer: str,
     observed: str,
     session_name: str | None = None,
+    history: DreamHistoryTarget | None = None,
 ) -> list[tuple[str, str]]:
     """
     Soft-delete multiple documents in a single UPDATE ... RETURNING statement.
@@ -942,6 +1250,9 @@ async def delete_documents(
     that matched the workspace/observer/observed filter and were not already
     soft-deleted. IDs that didn't match are silently skipped; callers can diff
     the returned ids against the input to detect misses.
+
+    With ``history``, the deleted rows' content is recorded to that dream run
+    in the same transaction.
     """
     if not document_ids:
         return []
@@ -960,10 +1271,30 @@ async def delete_documents(
         update(models.Document)
         .where(*conditions)
         .values(deleted_at=func.now())
-        .returning(models.Document.id, models.Document.level)
+        .returning(
+            models.Document.id,
+            models.Document.level,
+            models.Document.content,
+            models.Document.session_name,
+        )
     )
     result = await db.execute(stmt)
     rows = result.all()
+    if history is not None:
+        await record_removed(
+            db,
+            history,
+            workspace_name,
+            [
+                RemovedConclusion(
+                    id=row.id,
+                    level=row.level,
+                    content=row.content,
+                    session_name=row.session_name,
+                )
+                for row in rows
+            ],
+        )
     await db.commit()
     return [(row.id, row.level) for row in rows]
 
@@ -974,10 +1305,12 @@ async def delete_document_by_id(
     document_id: str,
 ) -> None:
     """
-    Soft-delete a document by ID and workspace.
+    Soft-delete a document by ID and workspace, and erase its history copies.
 
     Sets deleted_at timestamp to mark the document as deleted. The reconciliation
-    job handles vector store cleanup and hard deletion from the database.
+    job handles vector store cleanup and hard deletion from the database. Any
+    copy Representation History kept of it is deleted in the same transaction,
+    so a conclusion a dream already removed can still be erased this way.
 
     Args:
         db: Database session
@@ -985,7 +1318,8 @@ async def delete_document_by_id(
         document_id: ID of the document to delete
 
     Raises:
-        ResourceNotFoundException: If document not found or doesn't belong to the workspace
+        ResourceNotFoundException: If neither a live document nor a history copy
+            with this ID exists in the workspace
     """
     update_stmt = (
         update(models.Document)
@@ -997,8 +1331,10 @@ async def delete_document_by_id(
         .values(deleted_at=func.now())
     )
     result = cast(CursorResult[Any], await db.execute(update_stmt))
+    # After the document, the order a dream takes them in when it removes one.
+    erased = await erase_conclusion_history(db, workspace_name, document_id)
 
-    if result.rowcount == 0:
+    if result.rowcount == 0 and erased == 0:
         raise ResourceNotFoundException(
             f"Document {document_id} not found or does not belong to workspace {workspace_name}"
         )
@@ -1266,7 +1602,10 @@ def _document_model_from_create(
             internal_metadata=metadata_dict,
             session_name=doc.session_name,
             embedding=doc.embedding,
-            source_ids=doc.source_ids,
+            source_links=build_source_links(doc.source_ids, workspace_name),
+            source_message_links=build_source_message_links(
+                doc.source_message_ids, workspace_name
+            ),
         )
     else:
         new_doc = models.Document(
@@ -1278,7 +1617,10 @@ def _document_model_from_create(
             times_derived=doc.times_derived,
             internal_metadata=metadata_dict,
             session_name=doc.session_name,
-            source_ids=doc.source_ids,
+            source_links=build_source_links(doc.source_ids, workspace_name),
+            source_message_links=build_source_message_links(
+                doc.source_message_ids, workspace_name
+            ),
         )
     if doc.embedding:
         new_doc.sync_state = "pending"
@@ -1292,8 +1634,12 @@ async def _apply_document_row_updates(
     workspace_name: str,
     observer: str,
     observed: str,
+    replaced_out: list[models.Document] | None = None,
 ) -> list[schemas.DocumentCreate]:
-    """Lock target rows by id, apply ops, return fallbacks for vanished targets."""
+    """Lock target rows by id, apply ops, return fallbacks for vanished targets.
+
+    Rows a `replace` op soft-deletes are appended to ``replaced_out``.
+    """
     if not ops:
         return []
     # Deadlock fix: lock in id order (IN-clause order is ignored).
@@ -1312,6 +1658,32 @@ async def _apply_document_row_updates(
         .execution_options(populate_existing=True)
     )
     locked = {doc.id: doc for doc in result.scalars()}
+    # Read the targets' current citations under the row lock: the selectin
+    # collection can predate a concurrent writer's links.
+    cite_ids = sorted(
+        {
+            op.document_id
+            for op in ops
+            if op.kind == "reinforce"
+            and op.fallback_document is not None
+            and op.fallback_document.source_message_ids
+        }
+    )
+    existing_citations: dict[str, list[str]] = {doc_id: [] for doc_id in cite_ids}
+    if cite_ids:
+        citation_rows = await db.execute(
+            select(
+                models.ConclusionSourceMessage.conclusion_id,
+                models.ConclusionSourceMessage.message_id,
+            )
+            .where(models.ConclusionSourceMessage.conclusion_id.in_(cite_ids))
+            .order_by(
+                models.ConclusionSourceMessage.conclusion_id,
+                models.ConclusionSourceMessage.position,
+            )
+        )
+        for conclusion_id, message_id in citation_rows.all():
+            existing_citations[conclusion_id].append(message_id)
     now = datetime.datetime.now(datetime.UTC)
     fallbacks: list[schemas.DocumentCreate] = []
     stale_at_lock = {
@@ -1325,6 +1697,8 @@ async def _apply_document_row_updates(
         if op.kind == "replace":
             if row is not None and row.deleted_at is None:
                 row.deleted_at = now
+                if replaced_out is not None:
+                    replaced_out.append(row)
             continue
         # reinforce
         if op.document_id in stale_at_lock:
@@ -1335,8 +1709,83 @@ async def _apply_document_row_updates(
             # An earlier op in this batch replaced this row.
             continue
         row.times_derived = max(row.times_derived + 1, op.incoming_times_derived)
+        if op.fallback_document is not None:
+            _append_citations(
+                row,
+                existing_citations.get(row.id, []),
+                op.fallback_document.source_message_ids,
+                workspace_name,
+            )
     await db.flush()
     return fallbacks
+
+
+async def _record_created_history(
+    db: AsyncSession,
+    history: DreamHistoryTarget,
+    workspace_name: str,
+    *,
+    created: list[models.Document],
+    replaced: list[models.Document],
+    replaced_by: dict[str, models.Document | None],
+) -> None:
+    """Record a dream's created and dedup-replaced conclusions before commit."""
+    # New rows get their ids at flush.
+    await db.flush()
+    await record_created(
+        db,
+        history,
+        workspace_name,
+        [
+            CreatedConclusion(
+                id=doc.id,
+                level=doc.level,
+                source_ids=[
+                    link.source_id
+                    for link in sorted(doc.source_links, key=lambda link: link.position)
+                ],
+            )
+            for doc in created
+        ],
+    )
+    await record_removed(
+        db,
+        history,
+        workspace_name,
+        [
+            RemovedConclusion(
+                id=row.id,
+                level=row.level,
+                content=row.content,
+                session_name=row.session_name,
+                replaced_by=(
+                    replacement.id
+                    if (replacement := replaced_by.get(row.id)) is not None
+                    else None
+                ),
+            )
+            for row in replaced
+        ],
+    )
+
+
+def _append_citations(
+    row: models.Document,
+    existing: list[str],
+    incoming: list[str] | None,
+    workspace_name: str,
+) -> None:
+    """Add the incoming citations a reinforced row lacks, after its own.
+
+    ``existing`` is updated in place, so a second reinforce of the same row in
+    one batch sees the first one's additions.
+    """
+    for link in build_source_message_links(incoming, workspace_name):
+        if link.message_id in existing:
+            continue
+        link.position = len(existing)
+        row.source_message_links.append(link)
+        existing.append(link.message_id)
 
 
 class SemanticRejectionResult(Enum):
@@ -1428,6 +1877,7 @@ async def is_rejected_duplicate(
             existing_doc.content,
         )
         doc.times_derived = max(doc.times_derived, existing_doc.times_derived + 1)
+        # Soft-delete the existing document - reconciliation will clean up vectors and hard-delete
         existing_doc.deleted_at = datetime.datetime.now(datetime.UTC)
         await db.flush()
         return result
@@ -1559,34 +2009,44 @@ async def get_documents_by_ids(
     return result.scalars().all()
 
 
-async def get_child_observations(
-    db: AsyncSession,
+def get_child_observations(
     workspace_name: str,
     parent_id: str,
     *,
     observer: str | None = None,
     observed: str | None = None,
-) -> Sequence[models.Document]:
+    reverse: bool = False,
+) -> Select[tuple[models.Document]]:
     """
     Get all observations that have this document as a source/premise.
 
-    Useful for traversing the reasoning tree upward (source -> derived observations).
-    Uses GIN index on source_ids for efficient lookups.
+    Useful for traversing the reasoning tree upward (source -> derived
+    observations). Matches through document_sources, falling back to the
+    legacy JSONB column for rows the reconciler has not drained yet.
 
     Args:
-        db: Database session
         workspace_name: Workspace identifier
         parent_id: Document ID to find children of
         observer: Optional filter by observer
         observed: Optional filter by observed
+        reverse: Whether to reverse the order (oldest first)
 
     Returns:
-        Sequence of documents that reference this document as a source
+        Select query for documents that reference this document as a source,
+        for pagination support via apaginate()
     """
-    # Find documents where source_ids contains the parent_id
+    linked = (
+        select(literal(1))
+        .where(
+            models.DocumentSource.derived_id == models.Document.id,
+            models.DocumentSource.source_id == parent_id,
+        )
+        .exists()
+    )
+    # Include legacy linkage until the reconciler has drained it.
     stmt = select(models.Document).where(
         models.Document.workspace_name == workspace_name,
-        models.Document.source_ids.contains([parent_id]),
+        or_(linked, models.Document.legacy_sources().contains([parent_id])),
         models.Document.deleted_at.is_(None),
     )
     if observer:
@@ -1594,5 +2054,13 @@ async def get_child_observations(
     if observed:
         stmt = stmt.where(models.Document.observed == observed)
 
-    result = await db.execute(stmt)
-    return result.scalars().all()
+    # created_at is the transaction timestamp, so documents created in the
+    # same batch share it -- id keeps pagination deterministic.
+    if reverse:
+        stmt = stmt.order_by(models.Document.created_at.asc(), models.Document.id.asc())
+    else:
+        stmt = stmt.order_by(
+            models.Document.created_at.desc(), models.Document.id.desc()
+        )
+
+    return stmt

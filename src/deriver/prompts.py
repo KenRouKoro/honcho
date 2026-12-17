@@ -5,10 +5,39 @@ This module contains simplified prompt templates focused only on observation ext
 NO peer card instructions, NO working representation - just extract observations.
 """
 
+import re
+from datetime import datetime
 from functools import cache
+from html import escape
 from inspect import cleandoc as c
 
 from src.utils.tokens import estimate_tokens
+
+_MESSAGE_TAG = re.compile(r"<(?=/?message\b)", re.IGNORECASE)
+
+
+def format_deriver_message(
+    idx: int,
+    peer: str,
+    target: str,
+    created_at: datetime,
+    content: str,
+    *,
+    label: str | None = None,
+) -> str:
+    """Wrap one batch message in a tag carrying its index, author, and target flag.
+
+    Display names are escaped. Peer ids are restricted to ``[a-zA-Z0-9_-]`` upstream, so only the content
+    can carry markup; any ``<message``/``</message`` inside it is neutralized so
+    a message cannot forge its own tag boundary.
+    """
+    is_target = "true" if peer == target else "false"
+    time_str = created_at.strftime("%Y-%m-%d %H:%M:%S")
+    safe_content = _MESSAGE_TAG.sub("&lt;", content)
+    return (
+        f'<message idx="{idx}" peer="{escape(label or peer, quote=True)}" target="{is_target}" time="{time_str}">'
+        f"{safe_content}</message>"
+    )
 
 
 def _normalized_custom_instructions(custom_instructions: str | None) -> str | None:
@@ -82,18 +111,21 @@ RULES:
   (c) roleplay speech tics, persona/furry quirks (e.g. self-referring as "吾", mentioning tails/ears/wings), fictional roleplay actions (e.g. pretend cooking/feeding/petting an AI), NSFW banter, or obvious jokes/memes;
   (d) one-off transient status/check-ins with no lasting value (e.g. "at desk now", "got home", "going to sleep").
 - Never write internal agent IDs like `self_superior` or `self_standard_*` into observation text; refer to the bot by its chat display name or "助理".
-- If no message from the target peer contains a qualifying long-term fact, you MUST return an empty list `[]`.
-- Contextualize each observation sufficiently (e.g. "小明(12345)对下周药房的面试感到紧张" not just "小明(12345)很紧张")
+- If no target message contains a qualifying long-term fact, return `{{"explicit": []}}`.
+- Make each observation understandable without the original conversation.
+- Each message is wrapped as `<message idx="N" peer="..." target="true|false" time="...">`. `target="true"` marks messages authored by the target peer; `target="false"` marks everyone else.
+- Extract qualifying observations from `target="true"` messages. Use `target="false"` messages only as context to interpret them; never derive a fact about the target peer from what another peer said, did, or reported.
+- When the target peer answers a question or accepts a proposal from another peer ("yes", "the first one"), the details in that question or proposal count as stated by the target peer. A bare acknowledgement ("ok", "thanks") does not.
+- A batch may contain few or no `target="true"` messages, even when it holds many long messages from other peers (agent turns, tool output, system notices). In that case produce few or no conclusions.
+- For each observation, set `source_indices` to the `idx` values of the messages it rests on: the `target="true"` messages that state it, plus any `target="false"` message needed to interpret them (e.g. the question answered by "the first one"). Cite only messages that directly support the observation.
+- Do not record conversational mechanics (greeting, thanking, acknowledging, asking or answering a question) or anything true of nearly every participant.
+- Each conclusion states exactly one independent fact. Keep a fact's reason, purpose, tool, place, and qualifiers attached to it; they are part of the same fact. Split when a conclusion joins independent facts, or when a clause adds a new fact about a person or thing.
+- Do not emit two conclusions that state the same fact in different words.
+- Properly attribute observations to the correct subject. If the target peer is referencing someone or something else, make that clear.
+- Write each observation for a reader who knows only the peer id: identify other people and things by their relation to this peer, and leave no pronoun, "it", "there", or relative time unresolved.
+- Include only what is needed to identify who or what the observation is about and to state the fact. Do not add explanation or background.
 
-<examples>
-These examples are fabricated illustrations of the output format. Never emit a conclusion for which content comes from these examples. Every conclusion must be supported by the <messages> block only.
-
-EXAMPLES (using `小明(12345)` as the target peer):
-- EXPLICIT: "我刚满25岁，在武汉做后端开发" → ["小明(12345)今年25岁", "小明(12345)在武汉从事后端开发工作"]
-- EXPLICIT: "我家养了一只叫团子的柴犬，每天晚上带它散步" → ["小明(12345)养了一只名叫团子的柴犬", "小明(12345)每天晚上带狗散步"]
-- EXPLICIT: "111" / "看看记录" / "@小白" / "[图片]" → []
-- EXPLICIT: "吾今日心情大好，摇了摇尾巴"（角色扮演口癖/玩梗）→ []
-</examples>
+- Resolve relative dates using the time of the message that states the fact.
 
 {custom_instructions_section}
 

@@ -19,6 +19,8 @@ class ReconcilerType(str, Enum):
 
     SYNC_VECTORS = "sync_vectors"
     CLEANUP_QUEUE = "cleanup_queue"
+    PRUNE_DREAM_HISTORY = "prune_dream_history"
+    BACKFILL_DOCUMENT_SOURCES = "backfill_document_sources"
 
 
 # `PeerProfile` 住在 `schemas/api.py`：它同时是落库形态与 `session.context()` 的
@@ -85,6 +87,10 @@ class DocumentCreate(DocumentBase):
         default=None,
         description="Document IDs of source/premise documents -- for deductive and inductive documents",
     )
+    source_message_ids: list[str] | None = Field(
+        default=None,
+        description="Public IDs of the messages cited as evidence -- for explicit documents",
+    )
 
 
 class ObservationInput(BaseModel):
@@ -130,6 +136,7 @@ class SessionCounts(BaseModel):
     """Counts for a specific session in queue processing."""
 
     completed: int
+    failed: int
     in_progress: int
     pending: int
 
@@ -139,6 +146,7 @@ class QueueCounts(BaseModel):
 
     total: int
     completed: int
+    failed: int
     in_progress: int
     pending: int
     sessions: dict[str, SessionCounts]

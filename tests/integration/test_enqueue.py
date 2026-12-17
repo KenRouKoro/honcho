@@ -120,9 +120,9 @@ class TestEnqueueFunction:
         # When deriver is disabled, only summary records should be created (if applicable)
         # Since this is message 1, and 1 % 20 != 0 and 1 % 60 != 0, no summary should be created
         # No representation records should be created either (deriver disabled)
-        assert (
-            final_count == initial_count
-        ), f"Expected no queue items, but got {final_count - initial_count}"
+        assert final_count == initial_count, (
+            f"Expected no queue items, but got {final_count - initial_count}"
+        )
 
     @pytest.mark.asyncio
     async def test_session_normal_processing_single_peer(
@@ -284,7 +284,9 @@ class TestEnqueueFunction:
             assert item.payload.get("observed") == test_peer1.name
             observers = item.payload.get("observers")
             assert observers is not None
-            assert test_peer1.name in observers  # self-observation
+            assert (
+                test_peer1.name not in observers
+            )  # No mirror write with another active observer.
             assert test_peer2.name in observers  # peer2 observes others
 
     @pytest.mark.asyncio
@@ -354,7 +356,9 @@ class TestEnqueueFunction:
             assert item.payload.get("observed") == test_peer1.name
             observers = item.payload.get("observers")
             assert observers is not None
-            assert test_peer1.name in observers  # self-observation
+            assert (
+                test_peer1.name not in observers
+            )  # No mirror write with another active observer.
             assert observing_peer.name in observers  # observing_peer observes others
             assert (
                 unobserving_peer.name not in observers
@@ -477,7 +481,9 @@ class TestEnqueueFunction:
             assert observed is not None
             assert observers is not None
             senders_found.add(observed)
-            assert observed in observers  # self-observation
+            assert (
+                observed not in observers
+            )  # No mirror write with another active observer.
             assert observer_peer.name in observers  # observer_peer observes others
 
         # Both senders should have queue items
@@ -557,7 +563,9 @@ class TestEnqueueFunction:
         assert item.payload.get("observed") == sender_peer.name
         observers = item.payload.get("observers")
         assert observers is not None
-        assert sender_peer.name in observers  # self-observation (default config)
+        assert (
+            sender_peer.name not in observers
+        )  # No mirror write with another active observer.
         assert observer_peer.name in observers  # observer still in session
 
     @pytest.mark.asyncio
@@ -639,7 +647,9 @@ class TestEnqueueFunction:
         # Verify observer_who_left is NOT in the observers list
         assert observer_who_left.name not in observers
         assert observer_who_stayed.name in observers
-        assert sender_peer.name in observers
+        assert (
+            sender_peer.name not in observers
+        )  # No mirror write with another active observer.
 
     @pytest.mark.asyncio
     async def test_mixed_active_inactive_peers_complex_scenario(
@@ -740,7 +750,9 @@ class TestEnqueueFunction:
         assert item.payload.get("observed") == sender_peer.name
         observers = item.payload.get("observers")
         assert observers is not None
-        assert sender_peer.name in observers  # self-observation
+        assert (
+            sender_peer.name not in observers
+        )  # No mirror write with another active observer.
         assert active_observer.name in observers  # active and observing
 
         # Verify inactive and non-observing peers are not in observers list
@@ -853,9 +865,9 @@ class TestGetEffectiveObserveMeFunction:
                 observed = f"sender_{i}"
 
             result = get_effective_observe_me(observed, peers_with_configuration)
-            assert (
-                result == expected
-            ), f"Test case {i} failed: peer_config={peer_config}, session_config={session_config}, expected={expected}, got={result}"
+            assert result == expected, (
+                f"Test case {i} failed: peer_config={peer_config}, session_config={session_config}, expected={expected}, got={result}"
+            )
 
 
 @pytest.mark.asyncio
@@ -1134,7 +1146,9 @@ class TestAdvancedEnqueueEdgeCases:
         assert item.payload.get("observed") == existing_peer.name
         observers = item.payload.get("observers")
         assert observers is not None
-        assert existing_peer.name in observers  # self-observation (default)
+        assert (
+            existing_peer.name not in observers
+        )  # No mirror write with another active observer.
         assert observer_peer.name in observers  # observer (observing others)
 
 

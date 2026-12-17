@@ -35,6 +35,10 @@ EXPECTED_MEMBER_READ_ROUTES = {
         "/v3/workspaces/{workspace_id}/sessions/{session_id}/peers/{peer_id}/config",
     ),
     ("POST", "/v3/workspaces/{workspace_id}/sessions/{session_id}/search"),
+    (
+        "GET",
+        "/v3/workspaces/{workspace_id}/sessions/{session_id}/receipts/{receipt_id}",
+    ),
 }
 
 # Unambiguously mutating methods. POST is intentionally excluded: this codebase
@@ -103,6 +107,6 @@ def test_every_message_route_requires_auth():
     ]
     assert message_routes, "expected to find message routes mounted under the prefix"
     for route in message_routes:
-        assert any(
-            _auth_dependency_calls(route)
-        ), f"{route.methods} {route.path} has no auth dependency"
+        assert any(_auth_dependency_calls(route)), (
+            f"{route.methods} {route.path} has no auth dependency"
+        )

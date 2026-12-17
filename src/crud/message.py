@@ -19,7 +19,8 @@ from src.utils.formatting import (
     escape_ilike_pattern,
     utc_now_iso,
 )
-from src.utils.types import embedding_call_purpose
+from src.utils.scopes import is_scope_peer_name
+from src.utils.types import GetOrCreateResult, embedding_call_purpose
 from src.vector_store import get_external_vector_store
 
 from .display_name import record_session_display_names
@@ -67,7 +68,7 @@ async def get_peer_session_names(
 ) -> list[str]:
     """Get all session names where a peer has a membership record.
 
-    By default any membership record (regardless of joined_at/left_at) grants
+    Scopes always require active membership. For ordinary peers any membership record (regardless of joined_at/left_at) grants
     visibility to all messages in that session — this is the loose definition
     recall scoping uses.
 
@@ -91,7 +92,7 @@ async def get_peer_session_names(
         .where(models.session_peers_table.c.peer_name == peer_name)
         .distinct()
     )
-    if active_only:
+    if active_only or is_scope_peer_name(peer_name):
         stmt = stmt.where(models.session_peers_table.c.left_at.is_(None))
     result = await db.execute(stmt)
     return [row[0] for row in result.all()]
@@ -180,18 +181,19 @@ def observer_scope_clause(
     driver cannot serialize at all — and the resulting error carries every
     parameter in its text.
 
-    Matches the loose membership definition ``get_peer_session_names`` uses by
-    default: any membership record grants visibility, whether or not the peer
-    has since left the session.
+    Scope peers lose access immediately upon leaving a session. Ordinary
+    peers retain access to their historical conversations.
     """
     session_peers = models.session_peers_table
-    return (
+    stmt = (
         select(1)
         .where(session_peers.c.workspace_name == workspace_name)
         .where(session_peers.c.peer_name == observer)
         .where(session_peers.c.session_name == session_column)
-        .exists()
     )
+    if is_scope_peer_name(observer):
+        stmt = stmt.where(session_peers.c.left_at.is_(None))
+    return stmt.exists()
 
 
 def resolve_session_scope_clauses(
@@ -393,6 +395,20 @@ async def create_messages(
     workspace_name: str,
     session_name: str,
 ) -> list[models.Message]:
+    """Create and commit messages for direct CRUD callers."""
+    created, session = await stage_messages(db, messages, workspace_name, session_name)
+    await db.commit()
+    await finish_message_write(db, created, session)
+    return created
+
+
+async def stage_messages(
+    db: AsyncSession,
+    messages: list[schemas.MessageCreate],
+    workspace_name: str,
+    session_name: str,
+    internal_metadata: Sequence[dict[str, Any]] | None = None,
+) -> tuple[list[models.Message], GetOrCreateResult[models.Session]]:
     """
     Bulk create messages for a session while maintaining order.
 
@@ -408,6 +424,14 @@ async def create_messages(
     Raises:
         ValidationException: If a message is authored by a scope peer
     """
+    await db.execute(text("SET LOCAL lock_timeout = '5s'"))
+    await db.execute(
+        text(
+            "SELECT pg_advisory_xact_lock(hashtext(:workspace_name), hashtext(:session_name))"
+        ),
+        {"workspace_name": workspace_name, "session_name": session_name},
+    )
+
     # Scope peers are silent observers — they can never author messages. Keyed
     # off name+flag so a legacy peer merely occupying the reserved namespace
     # keeps ingesting. Must stay *before* get_or_create_session below: that call
@@ -422,18 +446,11 @@ async def create_messages(
 
     # Get or create session with peers in messages list
     peers = {message.peer_name: schemas.SessionPeerConfig() for message in messages}
-    await get_or_create_session(
+    session = await get_or_create_session(
         db,
+        defer_commit=True,
         session=schemas.SessionCreate(name=session_name, peers=peers),
         workspace_name=workspace_name,
-    )
-
-    await db.execute(text("SET LOCAL lock_timeout = '5s'"))
-    await db.execute(
-        text(
-            "SELECT pg_advisory_xact_lock(hashtext(:workspace_name), hashtext(:session_name))"
-        ),
-        {"workspace_name": workspace_name, "session_name": session_name},
     )
 
     # Get the last sequence number on a session - uses (workspace_name, session_name, seq_in_session) index
@@ -459,6 +476,9 @@ async def create_messages(
             peer_name=message.peer_name,
             content=message.content,
             h_metadata=message.metadata or {},
+            internal_metadata=internal_metadata[offset - 1]
+            if internal_metadata is not None
+            else {},
             workspace_name=workspace_name,
             public_id=generate_nanoid(),
             token_count=len(message.encoded_message),
@@ -499,7 +519,26 @@ async def create_messages(
             if pending_rows:
                 db.add_all(pending_rows)
 
-    await db.commit()
+    await db.flush()
+    return message_objects, session
+
+
+async def finish_message_write(
+    db: AsyncSession,
+    message_objects: list[models.Message],
+    session: GetOrCreateResult[models.Session],
+) -> None:
+    """Run cache and display-name side effects only after a successful commit."""
+    workspace_name, session_name = (
+        session.resource.workspace_name,
+        session.resource.name,
+    )
+    try:
+        await session.post_commit()
+    except Exception:
+        logger.warning(
+            "Message write committed but cache refresh failed", exc_info=True
+        )
 
     # Best-effort display_name persistence on message ingest so session_stats
     # and prompts have group cards even before (or when) deriver skips messages.
@@ -525,8 +564,6 @@ async def create_messages(
                 session_name,
                 exc_info=True,
             )
-
-    return message_objects
 
 
 async def get_messages(

@@ -1,17 +1,19 @@
 """
 Queue cleanup job.
 
-This module provides a periodic cleanup job that removes old processed queue items.
+This module provides a periodic cleanup job that removes old processed queue items
+and expired write receipts.
 """
 
 import logging
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 
-from sqlalchemy import CursorResult, delete
+from sqlalchemy import CursorResult, delete, select
 
 from src import models
 from src.config import settings
+from src.crud.write_receipt import delete_expired_receipts, erase_orphaned_receipts
 from src.dependencies import tracked_db
 
 logger = logging.getLogger(__name__)
@@ -28,22 +30,32 @@ async def cleanup_queue_items() -> int:
         The number of queue items deleted.
     """
     async with tracked_db("cleanup_queue_items") as db:
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
         error_cutoff = now - timedelta(
             seconds=settings.DERIVER.QUEUE_ERROR_RETENTION_SECONDS
         )
 
+        # Skip rows another transaction holds (a session or workspace deletion
+        # deleting the same processed rows) instead of waiting on them: this
+        # gets them on a later pass, and a statement that never waits can't be
+        # a deadlock partner.
         result = cast(
             CursorResult[Any],
             await db.execute(
                 delete(models.QueueItem).where(
-                    models.QueueItem.processed
-                    & (
-                        models.QueueItem.error.is_(None)
-                        | (
-                            models.QueueItem.error.is_not(None)
-                            & (models.QueueItem.created_at < error_cutoff)
+                    models.QueueItem.id.in_(
+                        select(models.QueueItem.id)
+                        .where(
+                            models.QueueItem.processed
+                            & (
+                                models.QueueItem.error.is_(None)
+                                | (
+                                    models.QueueItem.error.is_not(None)
+                                    & (models.QueueItem.created_at < error_cutoff)
+                                )
+                            )
                         )
+                        .with_for_update(skip_locked=True)
                     )
                 )
             ),
@@ -52,3 +64,44 @@ async def cleanup_queue_items() -> int:
         deleted_count = result.rowcount
         logger.info("Queue cleanup completed, deleted %d items", deleted_count)
         return deleted_count
+
+
+# Receipts deleted per transaction, so one cleanup never holds a long transaction.
+_RECEIPT_CLEANUP_BATCH = 5000
+
+
+async def cleanup_write_receipts() -> int:
+    """Delete write receipts older than DERIVER.RECEIPT_RETENTION_SECONDS.
+
+    Deletes in batches, each in its own transaction, until a batch comes back
+    short. A receipt deleted while its work is still pending stops being
+    tracked; its work still runs.
+
+    Returns:
+        The number of receipts deleted.
+    """
+    after = None
+    while True:
+        async with tracked_db("erase_orphaned_receipts") as db:
+            _, after = await erase_orphaned_receipts(
+                db, after=after, limit=_RECEIPT_CLEANUP_BATCH
+            )
+            await db.commit()
+        if after is None:
+            break
+    created_before = datetime.now(UTC) - timedelta(
+        seconds=settings.DERIVER.RECEIPT_RETENTION_SECONDS
+    )
+    deleted = 0
+    while True:
+        async with tracked_db("cleanup_write_receipts") as db:
+            batch = await delete_expired_receipts(
+                db, created_before=created_before, limit=_RECEIPT_CLEANUP_BATCH
+            )
+            await db.commit()
+        deleted += batch
+        if batch < _RECEIPT_CLEANUP_BATCH:
+            break
+    if deleted:
+        logger.info("Write receipt cleanup deleted %d receipts", deleted)
+    return deleted

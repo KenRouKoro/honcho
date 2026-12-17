@@ -610,6 +610,10 @@ def mock_openai_embeddings(request: pytest.FixtureRequest):
             "src.embedding_client.embedding_client.prepare_chunks"
         ) as mock_prepare_chunks,
         patch("src.embedding_client.embedding_client.batch_embed") as mock_batch_embed,
+        patch(
+            "src.embedding_client.embedding_client.truncate_to_token_limit",
+            side_effect=lambda text: text,  # pyright: ignore[reportUnknownLambdaType]
+        ) as mock_truncate,
     ):
         # Mock the embed method to return content-dependent embedding
         def embed_side_effect(content: str) -> list[float]:
@@ -648,6 +652,7 @@ def mock_openai_embeddings(request: pytest.FixtureRequest):
             "simple_batch_embed": mock_simple_batch_embed,
             "prepare_chunks": mock_prepare_chunks,
             "batch_embed": mock_batch_embed,
+            "truncate_to_token_limit": mock_truncate,
         }
 
 
@@ -985,6 +990,8 @@ def mock_tracked_db(request: pytest.FixtureRequest):
     tracked_db_targets = [
         "src.dependencies.tracked_db",
         "src.deriver.queue_manager.tracked_db",
+        "src.backlog.tracked_db",
+        "src.reconciler.queue_cleanup.tracked_db",
         "src.deriver.consumer.tracked_db",
         "src.deriver.enqueue.tracked_db",
         "src.routers.peers.tracked_db",
@@ -1004,6 +1011,9 @@ def mock_tracked_db(request: pytest.FixtureRequest):
         "src.reconciler.embed_now.tracked_db",
         "src.dialectic.core.tracked_db",
         "src.dreamer.specialists.tracked_db",
+        "src.utils.memory_brief.tracked_db",
+        "src.dreamer.working_memory.tracked_db",
+        "src.crud.dream_history.tracked_db",
         "src.dreamer.surprisal.tracked_db",
         "src.dreamer.profile.tracked_db",
         "src.dreamer.session_profile.tracked_db",

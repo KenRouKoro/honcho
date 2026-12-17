@@ -18,8 +18,9 @@ One refinement, added with the `scope` read option: on the *read* routes an
 observer position is refused too, even though a scope there is mechanically
 legitimate. Asking for a scope's perspective is what `scope` is for, and routing
 through it is what keeps the observer mechanics hidden — so `peer_perspective`,
-`GET /peers/{peer_id}/context`, chat and representation all refuse a raw scope
-peer name and point at `scope` instead. The invariant above still governs the
+`GET /peers/{peer_id}/context`, `GET /peers/{peer_id}/card`, chat and
+representation all refuse a raw scope peer name and point at `scope` instead, and
+`POST /peers/{peer_id}/sessions` points at the scopes routes. The invariant above still governs the
 storage side, where `observer_id` / `observer` remain ALLOW: a scope observing is
 the entire mechanism. Read "OBSERVER" as "may observe", not "may be named as one
 on any route".
@@ -263,6 +264,14 @@ def _b_card_observer_get(c: TestClient, ws: str, _s: str, p: str):
     return c.get(f"/v3/workspaces/{ws}/peers/{p}/card?target={_OTHER}")
 
 
+def _b_card_target_get(c: TestClient, ws: str, _s: str, p: str):
+    return c.get(f"/v3/workspaces/{ws}/peers/{_OTHER}/card?target={p}")
+
+
+def _b_peer_sessions(c: TestClient, ws: str, _s: str, p: str):
+    return c.post(f"/v3/workspaces/{ws}/peers/{p}/sessions", json={})
+
+
 def _b_peer_context_observer(c: TestClient, ws: str, _s: str, p: str):
     return c.get(f"/v3/workspaces/{ws}/peers/{p}/context")
 
@@ -396,10 +405,9 @@ POLICY: tuple[Case, ...] = (
         "GET",
         f"{_W}/peers/{{peer_id}}/card",
         "peer_id",
-        False,
-        reason=_OBSERVER_OK,
+        True,
+        refuse_missing=True,
         build=_b_card_observer_get,
-        allow_status=(200,),
     ),
     Case(
         "GET",
@@ -558,6 +566,8 @@ POLICY: tuple[Case, ...] = (
         build=_b_repr_observer,
     ),
     # ---- reads that neither create nor mutate knowledge about a scope ----
+    Case("POST", f"{_W}/dreams/list", "observer_id", False, reason=_READ_ONLY_OK),
+    Case("POST", f"{_W}/dreams/list", "observed_id", False, reason=_READ_ONLY_OK),
     Case(
         "POST", f"{_W}/peers/{{peer_id}}/search", "peer_id", False, reason=_READ_ONLY_OK
     ),
@@ -565,11 +575,15 @@ POLICY: tuple[Case, ...] = (
         "POST",
         f"{_W}/peers/{{peer_id}}/sessions",
         "peer_id",
-        False,
-        reason=(
-            "Read-only. A scope legitimately has member sessions; this is the "
-            "observer-mechanics view of POST /scopes/{scope_id}/sessions/list."
+        True,
+        refuse_missing=False,
+        missing_reason=(
+            "Read-only list keyed on session membership. A reserved name that does "
+            "not exist has no memberships, so it lists nothing, the same 200 any "
+            "absent peer gets, and nothing on this path creates the peer."
         ),
+        missing_status=(200,),
+        build=_b_peer_sessions,
     ),
     Case(
         "GET",
@@ -591,11 +605,9 @@ POLICY: tuple[Case, ...] = (
         "GET",
         f"{_W}/peers/{{peer_id}}/card",
         "target",
-        False,
-        reason=(
-            "Read-only. The write side (PUT with target) IS refused, so this can only "
-            "return pre-existing rows, never create them."
-        ),
+        True,
+        refuse_missing=True,
+        build=_b_card_target_get,
     ),
     Case(
         "POST",
@@ -744,9 +756,9 @@ def test_policy_entries_are_well_formed():
                     "status is 422 — missing_status is for the permissive cases"
                 )
             else:
-                assert (
-                    len(case.missing_reason.strip()) > 30
-                ), f"{case.key} tolerates a missing reserved name; say why"
+                assert len(case.missing_reason.strip()) > 30, (
+                    f"{case.key} tolerates a missing reserved name; say why"
+                )
                 assert case.missing_status, (
                     f"{case.key} tolerates a missing reserved name; name the exact "
                     "status(es) it should get, so a 5xx cannot satisfy the case"
@@ -757,9 +769,9 @@ def test_policy_entries_are_well_formed():
                 f"{case.key}: an allow case needs a builder and an expected "
                 "allow_status together, or neither"
             )
-            assert (
-                case.refuse_missing is None
-            ), f"{case.key}: refuse_missing applies to REFUSE cases only"
+            assert case.refuse_missing is None, (
+                f"{case.key}: refuse_missing applies to REFUSE cases only"
+            )
 
 
 _REFUSING = tuple(case for case in POLICY if case.refuse)
@@ -823,9 +835,9 @@ def test_refusing_position_rejects_a_real_scope(
     # A 422 alone proves nothing — a malformed body would also produce one.
     detail = result.text
     if case.schema_level:
-        assert (
-            "pattern" in detail
-        ), f"{case.key} expected a schema-level refusal; detail: {detail[:200]}"
+        assert "pattern" in detail, (
+            f"{case.key} expected a schema-level refusal; detail: {detail[:200]}"
+        )
     else:
         assert "scope" in detail.lower() and backing in detail, (
             f"{case.key} returned 422 but not because of the scope; "
@@ -927,11 +939,12 @@ async def test_refusing_position_and_a_missing_reserved_name(
     never adopt.
     """
     test_workspace, _ = sample_data
-    session_name, _ = _setup(client, test_workspace.name)
+    workspace_name = test_workspace.name
+    session_name, _ = _setup(client, workspace_name)
     missing = scope_peer_name(str(generate_nanoid()))
 
     assert case.build is not None
-    result = case.build(client, test_workspace.name, session_name, missing)
+    result = case.build(client, workspace_name, session_name, missing)
 
     if case.refuse_missing:
         assert result.status_code == 422, (
@@ -951,7 +964,7 @@ async def test_refusing_position_and_a_missing_reserved_name(
 
     minted = await db_session.scalar(
         select(models.Peer)
-        .where(models.Peer.workspace_name == test_workspace.name)
+        .where(models.Peer.workspace_name == workspace_name)
         .where(models.Peer.name == missing)
     )
     assert minted is None, (

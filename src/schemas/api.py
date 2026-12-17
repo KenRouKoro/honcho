@@ -31,7 +31,7 @@ from src.schemas.configuration import (
     SessionPeerConfig,
     WorkspaceConfiguration,
 )
-from src.utils.sanitization import NulStripped, strip_nul
+from src.utils.sanitization import NulStripped, StorableOnly, strip_nul
 from src.utils.scopes import (
     SCOPE_PEER_PREFIX,
     is_scope_peer_name,
@@ -346,7 +346,7 @@ class MessageCreate(MessageBase):
     @model_validator(mode="after")
     def validate_and_set_token_count(self) -> Self:
         encoding = tiktoken.get_encoding("o200k_base")
-        encoded_message = encoding.encode(self.content)
+        encoded_message = encoding.encode(self.content, disallowed_special=())
 
         self._encoded_message = encoded_message
         return self
@@ -371,10 +371,61 @@ class Message(MessageBase):
     created_at: datetime.datetime
     workspace_name: str = Field(serialization_alias="workspace_id")
     token_count: int
+    receipt_id: str | None = Field(
+        default=None,
+        description="The write receipt of the background work this message's "
+        + "write queued, read at GET /sessions/{session_id}/receipts/{receipt_id}. "
+        + "Set only in the response to the write that created the message.",
+    )
 
     model_config = ConfigDict(  # pyright: ignore
         from_attributes=True, populate_by_name=True
     )
+
+
+WriteReceiptStatus = Literal["pending", "applied", "failed", "erased"]
+
+
+class WriteReceiptEntry(BaseModel):
+    """One thing a write's queued work covers, and how it ended."""
+
+    kind: Literal["representation", "summary_short", "summary_long"] = Field(
+        ...,
+        description="A representation (one observer of one observed peer), or "
+        + "one tier of the session summary",
+    )
+    observer: str | None = Field(
+        default=None, description="The observing peer, for a representation"
+    )
+    observed: str | None = Field(
+        default=None, description="The observed peer, for a representation"
+    )
+    status: Literal["pending", "applied", "failed", "cancelled"] = Field(
+        ...,
+        description="pending until the work ends; applied once its result is "
+        + "stored (not necessarily searchable yet); failed if it ended without one",
+    )
+    error: str | None = Field(
+        default=None, description="The type of failure, without its details"
+    )
+    completed_at: datetime.datetime | None = None
+    erased: bool = Field(
+        ..., description="The session was deleted; the entry will not change again"
+    )
+
+
+class WriteReceipt(BaseModel):
+    """What a message write's queued background work covers, and how it ended."""
+
+    id: str
+    created_at: datetime.datetime
+    status: WriteReceiptStatus = Field(
+        ...,
+        description="erased if the session was deleted; otherwise pending while "
+        + "any entry is, failed if any entry failed, else applied (also when the "
+        + "write queued nothing)",
+    )
+    entries: list[WriteReceiptEntry]
 
 
 class MessageBatchCreate(BaseModel):
@@ -822,7 +873,40 @@ class Conclusion(BaseModel):
             "during dreaming)."
         ),
     )
+    source_ids: list[str] = Field(
+        default_factory=list,
+        description=(
+            "IDs of the conclusions this one was derived from: premises for "
+            "'deductive', supporting sources for 'inductive', conflicting "
+            "conclusions for 'contradiction'. Empty for 'explicit' conclusions, "
+            "which derive from messages rather than from other conclusions."
+        ),
+    )
+    source_message_ids: list[str] | None = Field(
+        default=None,
+        description=(
+            "IDs of the messages the deriver cited as evidence for an 'explicit' "
+            "conclusion, in citation order. Evidence may include messages from "
+            "peers other than the observed one. None for derived levels and for "
+            "conclusions written before citations were recorded."
+        ),
+    )
+    times_derived: int = Field(
+        default=1,
+        description="Number of times this conclusion has been independently derived.",
+    )
     created_at: datetime.datetime
+
+    @field_validator("source_ids", mode="before")
+    @classmethod
+    def empty_when_unlinked(cls, v: list[str] | None) -> list[str]:
+        """A conclusion with no premises has an empty list, never null.
+
+        ``Document.source_ids`` is None when a row has no linkage, which is the
+        internal signal for "unlinked". Callers get one shape for "derived from
+        nothing" instead of having to treat null and [] as the same thing.
+        """
+        return v if v is not None else []
 
     model_config = ConfigDict(  # pyright: ignore
         from_attributes=True,
@@ -874,7 +958,7 @@ class ConclusionCreate(BaseModel):
     def validate_token_count(self) -> Self:
         """Validate that content doesn't exceed embedding token limit."""
         encoding = tiktoken.get_encoding("o200k_base")
-        tokens = encoding.encode(self.content)
+        tokens = encoding.encode(self.content, disallowed_special=())
         self._token_count = len(tokens)
 
         if self._token_count > settings.EMBEDDING.MAX_INPUT_TOKENS:
@@ -1056,6 +1140,9 @@ class SessionQueueStatus(BaseModel):
     )
     total_work_units: int = Field(description="Total work units")
     completed_work_units: int = Field(description="Completed work units")
+    failed_work_units: int = Field(
+        description="Work units that ended in an error and won't be retried"
+    )
     in_progress_work_units: int = Field(
         description="Work units currently being processed"
     )
@@ -1069,12 +1156,18 @@ class QueueStatus(BaseModel):
     Internal infrastructure tasks (reconciler, webhook, deletion) are excluded.
 
     Note: completed_work_units reflects items since the last periodic queue
-    cleanup, not lifetime totals.
+    cleanup, and failed_work_units items within the error retention window
+    (DERIVER_QUEUE_ERROR_RETENTION_SECONDS, 30 days by default), not lifetime
+    totals.
     """
 
     total_work_units: int = Field(description="Total work units")
     completed_work_units: int = Field(
         description="Completed work units (since last periodic cleanup)"
+    )
+    failed_work_units: int = Field(
+        description="Work units that ended in an error and won't be retried"
+        + " (within the error retention window)"
     )
     in_progress_work_units: int = Field(
         description="Work units currently being processed"
@@ -1103,9 +1196,10 @@ class ScheduleDreamRequest(BaseModel):
     rebuild: bool = Field(
         False,
         description=(
-            "card_refresh dreams only: rebuild the peer card solely from "
-            "observations currently in the collection, without injecting the "
-            "existing card (use after removals)"
+            "card_refresh dreams only: rebuild the peer card from the current "
+            "conclusions, without injecting the existing card (use after "
+            "removals). Session summaries only point at candidates; an entry "
+            "is kept only when a current conclusion supports it."
         ),
     )
 
@@ -1160,3 +1254,137 @@ class WebhookEndpoint(WebhookEndpointBase):
     created_at: datetime.datetime
 
     model_config = ConfigDict(from_attributes=True, populate_by_name=True)  # pyright: ignore
+
+
+# ---------------------------------------------------------------------------
+# Representation History schemas
+# ---------------------------------------------------------------------------
+
+
+class DreamRunList(BaseModel):
+    """Filters for listing dream runs."""
+
+    # Peer IDs, which can be legacy or scope-backed names outside the new-peer
+    # pattern, so only characters Postgres can't bind are rejected.
+    observed_id: Annotated[str, StorableOnly] | None = Field(
+        default=None, description="Only runs about this peer"
+    )
+    observer_id: Annotated[str, StorableOnly] | None = Field(
+        default=None,
+        description="Only runs from this observer's perspective. Combine with `observed_id` for one representation.",
+    )
+    filters: dict[str, Any] | None = Field(
+        default=None,
+        description=(
+            'Filter object, e.g. `{"started_at": {"gte": "2026-01-01"}}`.'
+            " Filterable fields: `started_at`, `finished_at`, `observer_id`,"
+            " `observed_id`. Combined with the top-level peer filters by AND."
+        ),
+    )
+
+
+class DreamRun(BaseModel):
+    """One dream over a representation: the observer's model of the observed peer."""
+
+    id: str = Field(description="The dream's run ID")
+    observer: str = Field(
+        description="The peer whose representation the dream changed",
+        serialization_alias="observer_id",
+    )
+    observed: str = Field(
+        description="The peer the representation is about",
+        serialization_alias="observed_id",
+    )
+    dream_type: str | None = Field(
+        default=None,
+        description="The kind of dream, e.g. `omni` (deduction and induction) or a card refresh",
+    )
+    trigger_reason: str | None = Field(
+        default=None,
+        description="What scheduled the dream, e.g. `document_threshold` or `manual`",
+    )
+    status: Literal["running", "completed", "failed", "interrupted"] = Field(
+        description=(
+            "`failed` and `interrupted` runs can still have changes: each change"
+            " is committed as it is made."
+        )
+    )
+    created_count: int = Field(description="Conclusions the dream created")
+    removed_count: int = Field(description="Conclusions the dream removed")
+    peer_card_updated: bool = Field(
+        description="Whether the dream changed the peer card"
+    )
+    started_at: datetime.datetime
+    finished_at: datetime.datetime | None = None
+    pruned_at: datetime.datetime | None = Field(
+        default=None,
+        description=(
+            "When retention first deleted some of this run's changes. Null unless"
+            " a retention window (`DREAM_HISTORY_RETENTION_DAYS`, unset by"
+            " default) pruned the run, which can predate the current setting."
+            " Past the window a run keeps only the created conclusions that still"
+            " exist; `removed` and `peer_card` are gone. The counts stay as the"
+            " dream recorded them."
+        ),
+    )
+
+    model_config = ConfigDict(from_attributes=True, populate_by_name=True)  # pyright: ignore
+
+
+class DreamConclusionRef(BaseModel):
+    """A conclusion referenced by a dream, resolved when the run is read."""
+
+    id: str
+    content: str | None = Field(
+        default=None, description="Null when the conclusion is `unavailable`"
+    )
+    level: DocumentLevel | None = None
+    status: Literal["current", "removed", "unavailable"] = Field(
+        description=(
+            "`current`: still in the representation. `removed`: a later dream"
+            " removed it; `removed_in_run` names that dream. `unavailable`: it was"
+            " deleted (through the API, with its session, or by the deriver), or"
+            " the dream that removed it is past the server's retention window."
+        )
+    )
+    removed_in_run: str | None = None
+
+
+class DreamCreatedConclusion(BaseModel):
+    """A conclusion a dream created, with the conclusions it was derived from."""
+
+    conclusion: DreamConclusionRef
+    sources: list[DreamConclusionRef] = Field(
+        description="Premises for deductive conclusions, supporting evidence for inductive ones"
+    )
+    specialist: str | None = Field(
+        default=None, description="The dream specialist that made the change"
+    )
+
+
+class DreamRemovedConclusion(BaseModel):
+    """A conclusion a dream removed, as it read when it was removed."""
+
+    id: str
+    content: str
+    level: DocumentLevel | None = None
+    replaced_by: str | None = Field(
+        default=None,
+        description="Set when a new conclusion from the same dream superseded this one as a near-duplicate",
+    )
+    specialist: str | None = None
+
+
+class DreamPeerCardChange(BaseModel):
+    """The peer card before the dream's first update and after its last."""
+
+    before: list[str] | None = Field(description="Null when there was no card")
+    after: list[str]
+
+
+class DreamRunDetail(DreamRun):
+    """A dream run with every change it committed."""
+
+    created: list[DreamCreatedConclusion]
+    removed: list[DreamRemovedConclusion]
+    peer_card: DreamPeerCardChange | None = None

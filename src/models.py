@@ -1,6 +1,7 @@
 import datetime
+import re
 from logging import getLogger
-from typing import Any, final, override
+from typing import Any, cast, final, override
 
 from dotenv import load_dotenv
 from nanoid import generate as generate_nanoid
@@ -16,8 +17,10 @@ from sqlalchemy import (
     Identity,
     Index,
     Integer,
+    PrimaryKeyConstraint,
     Table,
     UniqueConstraint,
+    case,
     text,
 )
 from sqlalchemy.dialects.postgresql import JSONB, TEXT
@@ -374,6 +377,10 @@ class Collection(Base):
     )
 
 
+# Shape of a document id; legacy linkage arrays occasionally hold other refs.
+SOURCE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{21}$")
+
+
 @final
 class Document(Base):
     __tablename__: str = "documents"
@@ -389,9 +396,6 @@ class Document(Base):
         Integer, nullable=False, server_default=text("1")
     )
     embedding: MappedColumn[Any] = mapped_column(Vector(_VECTOR_DIM), nullable=True)
-    source_ids: Mapped[list[str] | None] = mapped_column(
-        JSONB, nullable=True, server_default=text("NULL")
-    )
     created_at: Mapped[datetime.datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), index=True
     )
@@ -418,6 +422,94 @@ class Document(Base):
     )
 
     collection = relationship("Collection", back_populates="documents")
+
+    # selectin (not lazy) is required: async lazy-loads raise MissingGreenlet.
+    source_links: Mapped[list["DocumentSource"]] = relationship(
+        "DocumentSource",
+        order_by="DocumentSource.position",
+        cascade="all, delete-orphan",
+        passive_deletes=True,
+        lazy="selectin",
+    )
+
+    # Pre-document_sources linkage. Read-only: the reconciler drains it into
+    # document_sources and NULLs it; a follow-up migration drops the column.
+    legacy_source_ids: Mapped[list[str] | None] = mapped_column(
+        "source_ids", JSONB(none_as_null=True), nullable=True
+    )
+
+    @classmethod
+    def legacy_sources(cls):
+        """Match the reconciler's precedence while old rows are being drained."""
+        candidates = (
+            cls.legacy_source_ids,
+            cls.internal_metadata["source_ids"],
+            cls.internal_metadata["premise_ids"],
+        )
+        return case(*[(func.jsonb_typeof(col) == "array", col) for col in candidates])
+
+    @property
+    def source_ids(self) -> list[str] | None:
+        """Parent conclusion IDs in original order; None when unlinked.
+
+        Falls back to the legacy JSONB locations for rows the reconciler has
+        not drained yet, in the same precedence order as the drain.
+        """
+        if self.source_links:
+            return [link.source_id for link in self.source_links]
+        metadata = self.internal_metadata or {}
+        for candidate in (
+            self.legacy_source_ids,
+            metadata.get("source_ids"),
+            metadata.get("premise_ids"),
+        ):
+            if isinstance(candidate, list):
+                ids = (
+                    sid
+                    for sid in cast(list[Any], candidate)
+                    if isinstance(sid, str) and SOURCE_ID_RE.fullmatch(sid)
+                )
+                return list(dict.fromkeys(ids)) or None
+        return None
+
+    @source_ids.setter
+    def source_ids(self, value: list[str] | None) -> None:
+        # Constructor convenience: kwargs apply in order, so workspace_name
+        # must be passed before source_ids. Dedupes (PK is (derived_id,
+        # source_id)); crud.build_source_links additionally drops malformed
+        # IDs from LLM output before they reach this point.
+        self.source_links = [
+            DocumentSource(
+                source_id=sid, position=i, workspace_name=self.workspace_name
+            )
+            for i, sid in enumerate(dict.fromkeys(value or []))
+        ]
+
+    # Messages the deriver cited as evidence for an explicit conclusion.
+    source_message_links: Mapped[list["ConclusionSourceMessage"]] = relationship(
+        "ConclusionSourceMessage",
+        order_by="ConclusionSourceMessage.position",
+        cascade="all, delete-orphan",
+        passive_deletes=True,
+        lazy="selectin",
+    )
+
+    @property
+    def source_message_ids(self) -> list[str] | None:
+        """Public ids of the cited messages in citation order; None when uncited."""
+        if self.source_message_links:
+            return [link.message_id for link in self.source_message_links]
+        return None
+
+    @source_message_ids.setter
+    def source_message_ids(self, value: list[str] | None) -> None:
+        # Same constructor ordering caveat as source_ids: workspace_name first.
+        self.source_message_links = [
+            ConclusionSourceMessage(
+                message_id=mid, position=i, workspace_name=self.workspace_name
+            )
+            for i, mid in enumerate(dict.fromkeys(value or []))
+        ]
 
     __table_args__ = (
         CheckConstraint("length(id) = 21", name="id_length"),
@@ -457,18 +549,83 @@ class Document(Base):
                 "embedding": "vector_cosine_ops"
             },  # Cosine distance operator
         ),
-        # GIN index for efficient tree traversal (finding children by source IDs)
-        Index(
-            "ix_documents_source_ids_gin",
-            "source_ids",
-            postgresql_using="gin",
-        ),
         # Composite index for efficient reconciliation queries
         Index(
             "ix_documents_sync_state_last_sync_at",
             "sync_state",
             "last_sync_at",
         ),
+        # Serves reverse traversal on undrained legacy rows; dropped with the
+        # column in the follow-up migration.
+        Index(
+            "ix_documents_source_ids_gin",
+            "source_ids",
+            postgresql_using="gin",
+        ),
+        # Rows the reconciler still has to drain; empty once the drain
+        # finishes. Dropped with the column in the follow-up migration.
+        Index(
+            "ix_documents_legacy_sources_pending",
+            "id",
+            postgresql_where=text(
+                "source_ids IS NOT NULL OR internal_metadata ?| ARRAY['source_ids', 'premise_ids']"  # noqa: E501
+            ),
+        ),
+    )
+
+
+@final
+class DocumentSource(Base):
+    """One reasoning-tree edge: derived_id was concluded from source_id."""
+
+    __tablename__: str = "document_sources"
+
+    derived_id: Mapped[str] = mapped_column(
+        ForeignKey("documents.id", ondelete="CASCADE"), primary_key=True
+    )
+    # Deliberately not an FK: the dreamer can emit IDs that never resolve,
+    # and sources may be deleted independently of their children.
+    source_id: Mapped[str] = mapped_column(TEXT, primary_key=True)
+    position: Mapped[int] = mapped_column(
+        Integer, nullable=False, server_default=text("0")
+    )
+    workspace_name: Mapped[str] = mapped_column(
+        ForeignKey("workspaces.name"), nullable=False
+    )
+
+    __table_args__ = (
+        # Reverse traversal ("who derived from me?") — replaces the old GIN index
+        Index("ix_document_sources_source_id", "source_id", "workspace_name"),
+        CheckConstraint("length(source_id) = 21", name="source_id_length"),
+        CheckConstraint("source_id ~ '^[A-Za-z0-9_-]+$'", name="source_id_format"),
+    )
+
+
+@final
+class ConclusionSourceMessage(Base):
+    """One evidence edge: conclusion_id cites message_id as evidence."""
+
+    __tablename__: str = "conclusion_source_messages"
+
+    conclusion_id: Mapped[str] = mapped_column(
+        ForeignKey("documents.id", ondelete="CASCADE"), primary_key=True
+    )
+    message_id: Mapped[str] = mapped_column(
+        ForeignKey("messages.public_id", ondelete="CASCADE"), primary_key=True
+    )
+    position: Mapped[int] = mapped_column(
+        Integer, nullable=False, server_default=text("0")
+    )
+    workspace_name: Mapped[str] = mapped_column(
+        ForeignKey("workspaces.name"), nullable=False
+    )
+
+    __table_args__ = (
+        Index(
+            "ix_conclusion_source_messages_message_id", "message_id", "workspace_name"
+        ),
+        CheckConstraint("length(message_id) = 21", name="message_id_length"),
+        CheckConstraint("message_id ~ '^[A-Za-z0-9_-]+$'", name="message_id_format"),
     )
 
 
@@ -498,6 +655,7 @@ class QueueItem(Base):
     message_id: Mapped[int | None] = mapped_column(
         BigInteger, ForeignKey("messages.id"), nullable=True
     )
+    receipt_id: Mapped[str | None] = mapped_column(TEXT, nullable=True)
 
     __table_args__ = (
         Index(
@@ -579,6 +737,134 @@ class SessionPeer(Base):
 
 
 @final
+class DreamRun(Base):
+    """One dream over an (observer, observed) pair, recorded for Representation History.
+
+    The id is the dream's run id, the same value its telemetry events carry.
+    The change counts are kept current by the writes that add change rows.
+    """
+
+    __tablename__: str = "dream_runs"
+
+    id: Mapped[str] = mapped_column(TEXT, nullable=False)
+    workspace_name: Mapped[str] = mapped_column(TEXT, nullable=False)
+    observer: Mapped[str] = mapped_column(TEXT, nullable=False)
+    observed: Mapped[str] = mapped_column(TEXT, nullable=False)
+    dream_type: Mapped[str | None] = mapped_column(TEXT, nullable=True)
+    trigger_reason: Mapped[str | None] = mapped_column(TEXT, nullable=True)
+    status: Mapped[str] = mapped_column(
+        TEXT, nullable=False, server_default=text("'running'")
+    )
+    created_count: Mapped[int] = mapped_column(
+        Integer, nullable=False, server_default=text("0")
+    )
+    removed_count: Mapped[int] = mapped_column(
+        Integer, nullable=False, server_default=text("0")
+    )
+    peer_card_updated: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, server_default=text("false")
+    )
+    started_at: Mapped[datetime.datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    finished_at: Mapped[datetime.datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    # Set when retention first deletes some of this run's changes. Past the
+    # window a run keeps only the created changes whose conclusion still exists.
+    pruned_at: Mapped[datetime.datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+
+    __table_args__ = (
+        PrimaryKeyConstraint("id"),
+        ForeignKeyConstraint(
+            ["workspace_name"],
+            ["workspaces.name"],
+            name="fk_dream_runs_ws_workspaces",
+        ),
+        # Listing a peer's history, newest first.
+        Index(
+            "ix_dream_runs_workspace_observed_started",
+            "workspace_name",
+            "observed",
+            "started_at",
+            "id",
+        ),
+        # Retention and the stale-run sweep, in run order.
+        Index("ix_dream_runs_started_at", "started_at"),
+        CheckConstraint(
+            "status IN ('running', 'completed', 'failed', 'interrupted')",
+            name="status_valid",
+        ),
+    )
+
+
+@final
+class DreamRunChange(Base):
+    """One committed change a dream made, written in the change's own transaction.
+
+    Content is copied only for removed conclusions, whose rows are hard-deleted
+    shortly after. Created conclusions and their sources are stored as ids and
+    resolved at read time, so deleting a conclusion also removes it from history.
+    `session_name` is the removed conclusion's session, so deleting that session
+    deletes the copy along with everything else the session produced.
+    """
+
+    __tablename__: str = "dream_run_changes"
+
+    id: Mapped[int] = mapped_column(BigInteger, Identity(), autoincrement=True)
+    run_id: Mapped[str] = mapped_column(TEXT, nullable=False)
+    workspace_name: Mapped[str] = mapped_column(TEXT, nullable=False)
+    kind: Mapped[str] = mapped_column(TEXT, nullable=False)
+    specialist: Mapped[str | None] = mapped_column(TEXT, nullable=True)
+    conclusion_id: Mapped[str | None] = mapped_column(TEXT, nullable=True)
+    level: Mapped[DocumentLevel | None] = mapped_column(TEXT, nullable=True)
+    content: Mapped[str | None] = mapped_column(TEXT, nullable=True)
+    session_name: Mapped[str | None] = mapped_column(TEXT, nullable=True)
+    source_ids: Mapped[list[str] | None] = mapped_column(JSONB, nullable=True)
+    replaced_by: Mapped[str | None] = mapped_column(TEXT, nullable=True)
+    peer_card_before: Mapped[list[str] | None] = mapped_column(JSONB, nullable=True)
+    peer_card_after: Mapped[list[str] | None] = mapped_column(JSONB, nullable=True)
+    created_at: Mapped[datetime.datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        PrimaryKeyConstraint("id"),
+        ForeignKeyConstraint(
+            ["run_id"],
+            ["dream_runs.id"],
+            ondelete="CASCADE",
+            name="fk_dream_run_changes_run_dream_runs",
+        ),
+        ForeignKeyConstraint(
+            ["workspace_name"],
+            ["workspaces.name"],
+            name="fk_dream_run_changes_ws_workspaces",
+        ),
+        Index("ix_dream_run_changes_run_id", "run_id", "id"),
+        # Resolving a source that a later dream removed.
+        Index(
+            "ix_dream_run_changes_removed_conclusion",
+            "workspace_name",
+            "conclusion_id",
+            postgresql_where=text("kind = 'removed'"),
+        ),
+        # Session deletion removes the copies that session produced.
+        Index(
+            "ix_dream_run_changes_session",
+            "workspace_name",
+            "session_name",
+            postgresql_where=text("session_name IS NOT NULL"),
+        ),
+        CheckConstraint(
+            "kind IN ('created', 'removed', 'peer_card')", name="kind_valid"
+        ),
+    )
+
+
+@final
 class KnowledgeEntry(Base):
     """A standalone, explicitly saved knowledge note.
 
@@ -627,5 +913,96 @@ class KnowledgeEntry(Base):
             postgresql_using="hnsw",
             postgresql_with={"m": 16, "ef_construction": 64},
             postgresql_ops={"embedding": "vector_cosine_ops"},
+        ),
+    )
+
+
+@final
+class WriteReceipt(Base):
+    """One message write that queued background work.
+
+    Its entries say what the work covers and how each part ended. A receipt
+    with no entries queued nothing to wait for. Retention deletes it with its
+    entries (DERIVER.RECEIPT_RETENTION_SECONDS).
+    """
+
+    __tablename__: str = "write_receipts"
+
+    id: Mapped[str] = mapped_column(TEXT, default=generate_nanoid)
+    workspace_name: Mapped[str] = mapped_column(TEXT, nullable=False)
+    # The session's stable id, so a recreated session of the same name never
+    # inherits the receipts of the one before it.
+    session_id: Mapped[str] = mapped_column(TEXT, nullable=False)
+    created_at: Mapped[datetime.datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        PrimaryKeyConstraint("id"),
+        Index("ix_write_receipts_created_at", "created_at"),
+        Index("ix_write_receipts_session", "workspace_name", "session_id"),
+    )
+
+
+@final
+class WriteReceiptEntry(Base):
+    """One thing a write's queued work covers, and how it ended.
+
+    `representation` entries are one per (observer, observed) pair; `summary_short`
+    and `summary_long` one per tier, since the two summaries save separately.
+    `message_id` is the last message of the write the entry waits on: for a
+    representation, the last one `observed` sent; for a summary tier, the last
+    one at that tier's boundary.
+
+    `status` starts `pending` and is set once, to `applied` or `failed` (see
+    crud.write_receipt for when). A transient failure that will be retried
+    leaves it `pending`. An entry with `erased_at` set is never completed.
+    """
+
+    __tablename__: str = "write_receipt_entries"
+
+    id: Mapped[int] = mapped_column(BigInteger, Identity(), autoincrement=True)
+    receipt_id: Mapped[str] = mapped_column(TEXT, nullable=False)
+    kind: Mapped[str] = mapped_column(TEXT, nullable=False)
+    observer: Mapped[str | None] = mapped_column(TEXT, nullable=True)
+    observed: Mapped[str | None] = mapped_column(TEXT, nullable=True)
+    message_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    status: Mapped[str] = mapped_column(
+        TEXT, nullable=False, server_default=text("'pending'")
+    )
+    error: Mapped[str | None] = mapped_column(TEXT, nullable=True)
+    completed_at: Mapped[datetime.datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    erased_at: Mapped[datetime.datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+
+    __table_args__ = (
+        PrimaryKeyConstraint("id"),
+        ForeignKeyConstraint(
+            ["receipt_id"],
+            ["write_receipts.id"],
+            ondelete="CASCADE",
+            name="fk_write_receipt_entries_receipt_write_receipts",
+        ),
+        Index(
+            "ix_write_receipt_entries_receipt",
+            "receipt_id",
+            "kind",
+        ),
+        CheckConstraint(
+            "kind IN ('representation', 'summary_short', 'summary_long')",
+            name="kind_valid",
+        ),
+        CheckConstraint(
+            "CASE WHEN kind = 'representation' AND erased_at IS NULL "
+            + "THEN observer IS NOT NULL AND observed IS NOT NULL "
+            + "ELSE observer IS NULL AND observed IS NULL END",
+            name="representation_has_peers",
+        ),
+        CheckConstraint(
+            "status IN ('pending', 'applied', 'failed', 'cancelled')",
+            name="status_valid",
         ),
     )

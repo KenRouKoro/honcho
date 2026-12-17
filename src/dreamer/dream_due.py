@@ -13,6 +13,7 @@ from src import models
 from src.config import settings
 from src.dependencies import tracked_db
 from src.dreamer.dream_scheduler import (
+    WORK_LIST_BACKLOG_KEY,
     DreamWindow,
     clamp_wake_to_window,
     effective_dream_window,
@@ -77,7 +78,9 @@ async def find_due_dreams(
             func.max(models.Document.created_at).label("newest_created_at"),
             func.array_agg(
                 aggregate_order_by(
-                    models.Document.session_name, models.Document.created_at.desc()
+                    models.Document.session_name,
+                    models.Document.created_at.desc(),
+                    models.Document.id.desc(),
                 )
             )[1].label("newest_session_name"),
         )
@@ -133,7 +136,17 @@ async def find_due_dreams(
         since_last_dream = explicit_count - int(
             dream_metadata.get("last_dream_document_count", 0)
         )
-        if since_last_dream < threshold:
+        # The work list's backlog is due even without new conclusions: without
+        # them, the attempt check below would never let the pair through again.
+        backlog_since = (
+            _parse_last_dream_at(dream_metadata.get("last_dream_at"))
+            if int(dream_metadata.get(WORK_LIST_BACKLOG_KEY, 0) or 0) > 0
+            else None
+        )
+        if (
+            since_last_dream < settings.DREAM.DOCUMENT_THRESHOLD
+            and backlog_since is None
+        ):
             continue
 
         if newest_created_at is None or newest_created_at > idle_cutoff:
@@ -166,7 +179,9 @@ async def find_due_dreams(
                     documents_since_last_dream=since_last_dream,
                     document_threshold=threshold,
                 ),
-                newest_created_at,
+                max(newest_created_at, backlog_since)
+                if backlog_since is not None
+                else newest_created_at,
             )
 
     if not candidates:
@@ -238,6 +253,7 @@ async def enqueue_due_dreams(*, now: datetime | None = None) -> int:
                 candidate.observed,
                 candidate.dream_type,
                 session_name=candidate.session_name,
+                session_scoped=False,
                 trigger_reason="reconciler_due_scan",
                 delay_reason="reconciler_compensation",
                 documents_since_last_dream_at_schedule=candidate.documents_since_last_dream,
@@ -320,15 +336,22 @@ async def _filter_with_dreams_enabled(
     return enabled
 
 
-def _within_min_hours_gate(last_dream_at: str, now: datetime) -> bool:
-    """True when the last dream is too recent for another one."""
+def _parse_last_dream_at(last_dream_at: Any) -> datetime | None:
+    """The stored `last_dream_at` as an aware datetime, or None if unusable."""
     try:
         last_dream_time = datetime.fromisoformat(last_dream_at)
     except (ValueError, TypeError):
-        return False
-
+        return None
     if last_dream_time.tzinfo is None:
         last_dream_time = last_dream_time.replace(tzinfo=UTC)
+    return last_dream_time
+
+
+def _within_min_hours_gate(last_dream_at: str, now: datetime) -> bool:
+    """True when the last dream is too recent for another one."""
+    last_dream_time = _parse_last_dream_at(last_dream_at)
+    if last_dream_time is None:
+        return False
 
     hours_since = (now - last_dream_time).total_seconds() / 3600
     return hours_since < settings.DREAM.MIN_HOURS_BETWEEN_DREAMS

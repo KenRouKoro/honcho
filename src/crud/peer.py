@@ -6,10 +6,10 @@ from logging import getLogger
 from typing import Any, Literal
 
 from cashews import NOT_NONE
-from sqlalchemy import ColumnElement, Select, and_, select
+from sqlalchemy import ColumnElement, Select, and_, exists, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import make_transient_to_detached
+from sqlalchemy.orm import InstrumentedAttribute, make_transient_to_detached
 
 from src import models, schemas
 from src.cache.client import (
@@ -120,6 +120,33 @@ def scope_peer_clause() -> ColumnElement[bool]:
     return and_(
         models.Peer.name.startswith(scopes_util.SCOPE_PEER_PREFIX, autoescape=True),
         models.Peer.internal_metadata.contains({"kind": scopes_util.SCOPE_KIND}),
+    )
+
+
+def exclude_scope_observers[RowT: tuple[Any, ...]](
+    stmt: Select[RowT],
+    observer: InstrumentedAttribute[str],
+    workspace_name: str,
+) -> Select[RowT]:
+    """Leave out rows whose observer is a scope peer.
+
+    The list-route counterpart of ``get_peers`` leaving scope peers out by
+    default. Keyed on the observer rather than on a copy mark, so it covers both
+    the copies a scope backfill makes and what dreams write under a scope.
+
+    Args:
+        stmt: A select over a table with an observer column.
+        observer: That table's observer column, e.g. ``models.Document.observer``.
+        workspace_name: The workspace the query reads, to match peers in.
+    """
+    return stmt.where(
+        ~exists(
+            select(models.Peer.id).where(
+                models.Peer.workspace_name == workspace_name,
+                models.Peer.name == observer,
+                scope_peer_clause(),
+            )
+        )
     )
 
 
@@ -259,6 +286,7 @@ async def get_or_create_peers(
     peers: list[schemas.PeerSpec],
     *,
     _retry: bool = False,
+    workspace_ensured: bool = False,
     _pending_invalidation: list[str] | None = None,
 ) -> GetOrCreateResult[list[models.Peer]]:
     """
@@ -282,7 +310,9 @@ async def get_or_create_peers(
             reserved-prefix or non-conforming name on the create path
     """
 
-    await get_or_create_workspace(db, schemas.WorkspaceCreate(name=workspace_name))
+    # A second cached lookup could publish a workspace before its transaction commits.
+    if not workspace_ensured:
+        await get_or_create_workspace(db, schemas.WorkspaceCreate(name=workspace_name))
     peer_names = [p.name for p in peers]
     # Before the lookup: these values cannot match a stored row and would fail
     # inside the query itself rather than as a clean 422.
@@ -368,6 +398,7 @@ async def get_or_create_peers(
             workspace_name,
             peers,
             _retry=True,
+            workspace_ensured=True,
             _pending_invalidation=(_pending_invalidation or [])
             + [p.name for p in changed_peers],
         )
